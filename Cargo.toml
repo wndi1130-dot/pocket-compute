@@ -1,0 +1,21 @@
+[package]
+name = "pocket-compute"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust remote compute node & heterogeneous overflow mesh for repurposing non-root Android ARM64 phones alongside Windows/Linux hosts"
+repository = "https://github.com/wndi1130-dot/pocket-compute"
+keywords = ["android", "arm64", "compute", "distributed", "rust"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "pcompute"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

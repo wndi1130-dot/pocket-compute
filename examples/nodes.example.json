@@ -1,0 +1,30 @@
+{
+  "nodes": [
+    {
+      "name": "primary-laptop",
+      "priority": 10,
+      "overflow_ram_mb": 4096,
+      "local_port": 19420,
+      "remote_port": 19420,
+      "token_file": "~/.pocket-compute/primary.token",
+      "ssh_host": "my-secondary-laptop",
+      "legacy_profile": {
+        "os": "windows",
+        "arch": "x86_64",
+        "shells": ["cmd", "powershell"],
+        "tools": ["python", "cargo", "rustc", "ffmpeg", "node", "git"]
+      }
+    },
+    {
+      "name": "android-arm64",
+      "priority": 20,
+      "overflow_ram_mb": 2048,
+      "local_port": 19421,
+      "remote_port": 19421,
+      "token_file": "~/.pocket-compute/android-arm64.token",
+      "adb_serial": "YOUR_ADB_SERIAL_OPTIONAL",
+      "ssh_host": "android-arm64-tailscale",
+      "ssh_port": 8022
+    }
+  ]
+}

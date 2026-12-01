@@ -1,0 +1,9 @@
+/target/
+*.exe
+*.apk
+*.token
+*.lock
+.DS_Store
+Thumbs.db
+nodes.json
+scratch/
