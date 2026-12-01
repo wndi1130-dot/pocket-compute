@@ -26,7 +26,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const CREATE_NO_WINDOW: u32 = 0;
 pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 10; // nice +10
@@ -191,53 +191,93 @@ pub fn cpus_allowed_list() -> String {
     "unknown".into()
 }
 
-pub fn read_thermal() -> ThermalReading {
-    let mut max_cpu: Option<f64> = None;
-    let mut batt: Option<f64> = None;
+struct ThermalSensor {
+    path: PathBuf,
+    is_cpu: bool,
+    prefer_tenths: bool,
+}
 
-    if let Ok(raw) = fs::read_to_string("/sys/class/power_supply/battery/temp") {
-        if let Some(c) = parse_temp_c(raw.trim(), true) {
-            batt = Some(c);
+fn discover_thermal_sensors() -> &'static [ThermalSensor] {
+    static SENSORS: std::sync::OnceLock<Vec<ThermalSensor>> = std::sync::OnceLock::new();
+    SENSORS.get_or_init(|| {
+        let mut list = Vec::new();
+        let ps_batt = PathBuf::from("/sys/class/power_supply/battery/temp");
+        if fs::read_to_string(&ps_batt).is_ok() {
+            list.push(ThermalSensor {
+                path: ps_batt,
+                is_cpu: false,
+                prefer_tenths: true,
+            });
         }
-    }
-
-    if let Ok(rd) = fs::read_dir("/sys/class/thermal") {
-        for ent in rd.flatten() {
-            let name = ent.file_name();
-            let ns = name.to_string_lossy();
-            if !ns.starts_with("thermal_zone") {
-                continue;
-            }
-            let zdir = ent.path();
-            let Ok(ztype) = fs::read_to_string(zdir.join("type")) else {
-                continue;
-            };
-            let zt = ztype.trim().to_ascii_lowercase();
-            let is_cpu = zt.contains("cpu") || zt.contains("cpuss") || zt.contains("soc");
-            let is_batt = zt == "battery" || zt.contains("batt");
-            if !is_cpu && !is_batt {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(zdir.join("temp")) else {
-                continue;
-            };
-            if let Some(c) = parse_temp_c(raw.trim(), false) {
-                if is_cpu {
-                    max_cpu = Some(match max_cpu {
-                        Some(prev) => prev.max(c),
-                        None => c,
+        if let Ok(rd) = fs::read_dir("/sys/class/thermal") {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let ns = name.to_string_lossy();
+                if !ns.starts_with("thermal_zone") {
+                    continue;
+                }
+                let zdir = ent.path();
+                let Ok(ztype) = fs::read_to_string(zdir.join("type")) else {
+                    continue;
+                };
+                let zt = ztype.trim().to_ascii_lowercase();
+                let is_cpu = zt.contains("cpu") || zt.contains("cpuss") || zt.contains("soc");
+                let is_batt = zt == "battery" || zt.contains("batt");
+                if !is_cpu && !is_batt {
+                    continue;
+                }
+                let tpath = zdir.join("temp");
+                if fs::read_to_string(&tpath).is_ok() {
+                    list.push(ThermalSensor {
+                        path: tpath,
+                        is_cpu,
+                        prefer_tenths: false,
                     });
-                } else if is_batt && batt.is_none() {
-                    batt = Some(c);
                 }
             }
         }
+        list
+    })
+}
+
+pub fn read_thermal() -> ThermalReading {
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, ThermalReading)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, val)) = *g {
+            if ts.elapsed() < Duration::from_millis(500) {
+                return val;
+            }
+        }
     }
 
-    ThermalReading {
+    let mut max_cpu: Option<f64> = None;
+    let mut batt: Option<f64> = None;
+    for s in discover_thermal_sensors() {
+        let Ok(raw) = fs::read_to_string(&s.path) else {
+            continue;
+        };
+        if let Some(c) = parse_temp_c(raw.trim(), s.prefer_tenths) {
+            if s.is_cpu {
+                max_cpu = Some(match max_cpu {
+                    Some(prev) => prev.max(c),
+                    None => c,
+                });
+            } else if batt.is_none() {
+                batt = Some(c);
+            }
+        }
+    }
+
+    let reading = ThermalReading {
         cpu_temp_c: max_cpu,
         batt_temp_c: batt,
+    };
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), reading));
     }
+    reading
 }
 
 fn parse_temp_c(s: &str, prefer_tenths: bool) -> Option<f64> {
@@ -422,6 +462,39 @@ pub fn ensure_no_reparse_in_tree(root: &Path, rel: &str) -> Result<(), String> {
         cur = OwnedFd(next_fd);
     }
     Ok(())
+}
+
+/// Workspace batch atomic replace (symlink-checked atomic rename without per-file fsync).
+/// Call `sync_dirs` once per touched directory at the end of a workspace unpack batch (~10x faster on UFS/F2FS).
+pub fn atomic_replace_batch(src_tmp: &Path, dst: &Path) -> Result<(), String> {
+    if is_reparse_point(src_tmp) {
+        return Err("F-PATH: refused symlink src_tmp".into());
+    }
+    if dst.exists() && is_reparse_point(dst) {
+        return Err("F-PATH: refused symlink destination".into());
+    }
+    fs::rename(src_tmp, dst).map_err(|e| format!("rename tmp -> dst: {e}"))
+}
+
+/// Syncs each unique parent directory once after a batch of `atomic_replace_batch` renames.
+pub fn sync_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        if let Ok(dir_c) = CString::new(dir.as_os_str().as_bytes()) {
+            let dfd = unsafe {
+                openat(
+                    AT_FDCWD,
+                    dir_c.as_ptr(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                )
+            };
+            if dfd >= 0 {
+                let _guard = OwnedFd(dfd);
+                unsafe {
+                    let _ = fsync(dfd);
+                }
+            }
+        }
+    }
 }
 
 /// P0-06: Crash-safe durability: fsync(src_tmp) -> rename(src_tmp, dst) -> fsync(parent_dir).

@@ -39,12 +39,15 @@ export HOME=/data/data/com.termux/files/home
 export PATH="$PREFIX/bin:$HOME/bin:$PATH"
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 sshd </dev/null >/dev/null 2>&1 || true
-if [ -x "$HOME/bin/pcompute" ]; then
-  nohup "$HOME/bin/pcompute" daemon --port 19421 --root "$HOME/pocket-compute" \
+# Keep the Termux:Boot session alive so Android preserves Termux's Foreground Service
+# and foreground cpuset (big cores active), and auto-respawns on hot binary upgrades.
+while [ -x "$HOME/bin/pcompute" ]; do
+  "$HOME/bin/pcompute" daemon --port 19421 --root "$HOME/pocket-compute" \
     --min-ram-mb 2048 --min-disk-mb 5120 --max-concurrent 1 \
     --max-cpu-temp 82 --max-batt-temp 42 \
-    >"$HOME/pocket-compute/daemon.log" 2>&1 </dev/null &
-fi
+    >"$HOME/pocket-compute/daemon.log" 2>&1
+  sleep 1
+done
 EOF
 chmod 700 "$HOME/.termux/boot/start-pcompute.sh"
 

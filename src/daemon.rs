@@ -23,10 +23,10 @@ use crate::platform::{
     CREATE_NO_WINDOW, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
 };
 use crate::proto::{
-    cache_path_safe, diff_needed, join_rel, manifest_from_json, pack_files_to_vec, read_http_body,
-    read_http_head, scan_manifest_bounded, unpack_stream, write_http_response, DEFAULT_EXCLUDES,
-    DEFAULT_SCAN_MEM_BUDGET_BYTES, MAX_CONTROL_BODY_BYTES, MAX_RESPONSE_BODY_BYTES,
-    MAX_UPLOAD_BODY_BYTES,
+    cache_path_safe, diff_needed, join_rel, manifest_from_json, merge_hash_cache_entries,
+    pack_files_to_vec, read_http_body, read_http_head, scan_manifest_bounded, unpack_slice,
+    write_http_response, DEFAULT_EXCLUDES, DEFAULT_SCAN_MEM_BUDGET_BYTES, MAX_CONTROL_BODY_BYTES,
+    MAX_RESPONSE_BODY_BYTES, MAX_UPLOAD_BODY_BYTES,
 };
 use crate::sha256::{ct_eq, hex_of_file};
 use crate::vsm::{
@@ -36,7 +36,7 @@ use crate::vsm::{
 };
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1049,15 +1049,19 @@ fn handle_request_with_json_budget(
                     }
                 }
                 let t0 = Instant::now();
-                match unpack_stream(Cursor::new(body), &ws_root) {
+                match unpack_slice(body, &ws_root) {
                     Ok(stats) => {
-                        // R3-08: guard BOTH `.pcompute_meta` parent dir AND `hash_cache.json` against reparse points!
+                        // R3-08: guard BOTH `.pcompute_meta` parent dir AND `hash_cache.json` against reparse points,
+                        // then incrementally merge newly unpacked file digests instead of wiping the entire cache!
                         if ensure_no_reparse_in_tree(&ws_root, ".pcompute_meta/hash_cache.json")
                             .is_ok()
                             && cache_path_safe(&cache_path)
-                            && cache_path.exists()
                         {
-                            let _ = fs::remove_file(&cache_path);
+                            merge_hash_cache_entries(
+                                &cache_path,
+                                &stats.unpacked,
+                                PULL_MANIFEST_SCRATCH_BYTES,
+                            );
                         }
                         return json_ok(
                             J::obj()

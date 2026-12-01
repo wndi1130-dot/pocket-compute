@@ -161,18 +161,22 @@ pub fn hex_of(data: &[u8]) -> String {
     s.hex()
 }
 
-pub fn hex_of_file(path: &Path) -> io::Result<String> {
+pub fn hex_of_file_with_buf(path: &Path, buf: &mut [u8]) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut s = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = f.read(buf)?;
         if n == 0 {
             break;
         }
         s.update(&buf[..n]);
     }
     Ok(s.hex())
+}
+
+pub fn hex_of_file(path: &Path) -> io::Result<String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    hex_of_file_with_buf(path, &mut buf)
 }
 
 /// Constant-time comparison for Bearer tokens to avoid timing leaks.

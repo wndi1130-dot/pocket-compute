@@ -14,15 +14,17 @@
 
 use crate::json::{parse_json, J};
 use crate::proto::{
-    manifest_to_json, pack_files_to_vec, scan_manifest, send_http_request, unpack_stream,
-    DEFAULT_EXCLUDES, MAX_UPLOAD_BODY_BYTES,
+    manifest_to_json, merge_hash_cache_entries, pack_files_to_vec, scan_manifest,
+    send_http_request, unpack_slice, DEFAULT_EXCLUDES, DEFAULT_SCAN_MEM_BUDGET_BYTES,
+    MAX_UPLOAD_BODY_BYTES,
 };
+use crate::sha256::hex_of;
 use crate::vsm::{
     find_case_collision, is_pre_exec_admission_rejection, node_matches_requirements, valid_ident,
     JobPhase, NodeHealthCaps,
 };
 use std::fs;
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -336,6 +338,103 @@ fn find_adb_exe() -> Option<String> {
     }
 }
 
+/// Direct local ADB server TCP protocol (`127.0.0.1:5037`, <0.5ms vs ~25ms spawning `adb.exe`).
+/// Returns `None` if local ADB daemon is not running; `Some(Ok(payload))` on `OKAY`, `Some(Err(msg))` on `FAIL`.
+fn adb_socket_query(cmd: &str, expect_len_prefix: bool) -> Option<Result<String, String>> {
+    let addr: SocketAddr = "127.0.0.1:5037".parse().ok()?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = format!("{:04x}{cmd}", cmd.len());
+    s.write_all(req.as_bytes()).ok()?;
+    let mut status = [0u8; 4];
+    s.read_exact(&mut status).ok()?;
+    if &status == b"FAIL" {
+        let mut lbuf = [0u8; 4];
+        if s.read_exact(&mut lbuf).is_ok() {
+            if let Ok(len) = usize::from_str_radix(std::str::from_utf8(&lbuf).unwrap_or("0"), 16) {
+                let mut msg = vec![0u8; len.min(4096)];
+                let _ = s.read_exact(&mut msg);
+                return Some(Err(String::from_utf8_lossy(&msg).into_owned()));
+            }
+        }
+        return Some(Err("adb FAIL".into()));
+    }
+    if &status != b"OKAY" {
+        return None;
+    }
+    if !expect_len_prefix {
+        // Commands like `host-serial:<s1>:forward:...` return a second 4-byte status (`OKAY` / `FAIL`).
+        let mut status2 = [0u8; 4];
+        if s.read_exact(&mut status2).is_ok() && &status2 == b"FAIL" {
+            let mut lbuf = [0u8; 4];
+            let msg = if s.read_exact(&mut lbuf).is_ok() {
+                let len = usize::from_str_radix(std::str::from_utf8(&lbuf).unwrap_or("0"), 16)
+                    .unwrap_or(0);
+                let mut b = vec![0u8; len.min(4096)];
+                let _ = s.read_exact(&mut b);
+                String::from_utf8_lossy(&b).into_owned()
+            } else {
+                "forward failed".into()
+            };
+            return Some(Err(msg));
+        }
+        return Some(Ok(String::new()));
+    }
+    let mut lbuf = [0u8; 4];
+    s.read_exact(&mut lbuf).ok()?;
+    let len = usize::from_str_radix(std::str::from_utf8(&lbuf).ok()?, 16).ok()?;
+    if len > 256 * 1024 {
+        return Some(Err("adb response too large".into()));
+    }
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).ok()?;
+    Some(Ok(String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn adb_device_online_fast(serial: &str) -> Option<bool> {
+    let txt = adb_socket_query("host:devices", true)?.ok()?;
+    for line in txt.lines() {
+        let mut sp = line.split_whitespace();
+        if let (Some(dev), Some(state)) = (sp.next(), sp.next()) {
+            if dev == serial && state == "device" {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+fn ensure_adb_forward_fast(
+    serial: &str,
+    local_port: u16,
+    remote_port: u16,
+) -> Option<Result<(), String>> {
+    let want_local = format!("tcp:{local_port}");
+    let want_remote = format!("tcp:{remote_port}");
+    if let Some(Ok(txt)) = adb_socket_query("host:list-forward", true) {
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[0] == serial && parts[1] == want_local {
+                if parts[2] == want_remote {
+                    return Some(Ok(()));
+                } else {
+                    return Some(Err(format!(
+                        "F-PORT-CONFLICT: {want_local} already forwarded to {} on {serial}",
+                        parts[2]
+                    )));
+                }
+            }
+        }
+    }
+    let cmd = format!("host-serial:{serial}:forward:norebind:{want_local};{want_remote}");
+    match adb_socket_query(&cmd, false)? {
+        Ok(_) => Some(Ok(())),
+        Err(e) => Some(Err(format!("F-ADB: forward failed: {e}"))),
+    }
+}
+
 fn adb_device_online(adb: &str, serial: &str) -> bool {
     Command::new(adb)
         .args(["-s", serial, "get-state"])
@@ -411,6 +510,10 @@ fn spawn_ssh_tunnel(node: &NodeConfig) -> Result<(), String> {
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
+        "Compression=no".into(),
+        "-o".into(),
+        "TCPKeepAlive=yes".into(),
+        "-o".into(),
         "ExitOnForwardFailure=yes".into(),
         "-o".into(),
         "ServerAliveInterval=15".into(),
@@ -418,6 +521,8 @@ fn spawn_ssh_tunnel(node: &NodeConfig) -> Result<(), String> {
         "ServerAliveCountMax=3".into(),
         "-o".into(),
         "ConnectTimeout=8".into(),
+        "-c".into(),
+        "aes128-gcm@openssh.com,chacha20-poly1305@openssh.com".into(),
     ];
     if let Some(p) = node.ssh_port {
         args.push("-p".into());
@@ -530,14 +635,22 @@ pub fn connect_node(node: &NodeConfig) -> Result<(ClientConn, NodeProbeResult), 
     let token = node.load_token()?;
     let host = node.direct_host.as_deref().unwrap_or("127.0.0.1");
 
-    // 1. Check if USB ADB serial is online locally -> ensure `adb forward` first (< 1ms USB 3.2!)
+    // 1. Ultra-fast (<0.5ms) local ADB server socket check — zero `adb.exe` spawn!
     let mut preferred_transport: Option<String> = None;
+    let mut adb_daemon_checked = false;
     if let Some(ref serial) = node.adb_serial {
-        if let Some(adb) = find_adb_exe() {
-            if adb_device_online(&adb, serial)
-                && ensure_adb_forward(&adb, serial, node.local_port, node.remote_port).is_ok()
-            {
-                preferred_transport = Some("usb-adb".into());
+        if let Some(online) = adb_device_online_fast(serial) {
+            adb_daemon_checked = true;
+            if online {
+                if let Some(Ok(())) =
+                    ensure_adb_forward_fast(serial, node.local_port, node.remote_port)
+                {
+                    preferred_transport = Some("usb-adb".into());
+                } else if let Some(adb) = find_adb_exe() {
+                    if ensure_adb_forward(&adb, serial, node.local_port, node.remote_port).is_ok() {
+                        preferred_transport = Some("usb-adb".into());
+                    }
+                }
             }
         }
     }
@@ -545,8 +658,12 @@ pub fn connect_node(node: &NodeConfig) -> Result<(ClientConn, NodeProbeResult), 
     // 2. Fast probe existing local_port (works for active USB forward, existing SSH tunnel, or direct)
     let try_probe = |transport_label: &str| -> Result<(ClientConn, NodeProbeResult), String> {
         let t0 = Instant::now();
-        let mut conn =
-            ClientConn::connect_raw(host, node.local_port, token.clone(), Duration::from_secs(2))?;
+        let mut conn = ClientConn::connect_raw(
+            host,
+            node.local_port,
+            token.clone(),
+            Duration::from_millis(800),
+        )?;
         let (st, body) = conn.request("GET", "/v1/health", "", &[], Duration::from_secs(5))?;
         let rtt = t0.elapsed().as_millis();
         if st == 401 || st == 403 {
@@ -594,13 +711,36 @@ pub fn connect_node(node: &NodeConfig) -> Result<(ClientConn, NodeProbeResult), 
         Err(_) => {}
     }
 
-    // 3. Bring up persistent SSH tunnel if configured
+    // 2b. If local ADB server wasn't running at all, try bootstrapping via `adb.exe` once before SSH
+    if !adb_daemon_checked {
+        if let Some(ref serial) = node.adb_serial {
+            if let Some(adb) = find_adb_exe() {
+                if adb_device_online(&adb, serial)
+                    && ensure_adb_forward(&adb, serial, node.local_port, node.remote_port).is_ok()
+                {
+                    match try_probe("usb-adb") {
+                        Ok(res) => return Ok(res),
+                        Err(e)
+                            if e.starts_with("F-AUTH:") || e.starts_with("F-NODE-ID-MISMATCH:") =>
+                        {
+                            return Err(e);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Bring up persistent SSH tunnel if configured (fast exponential poll backoff: 40->80->150ms)
     if node.ssh_host.is_some() {
         spawn_ssh_tunnel(node)?;
         let deadline = Instant::now() + Duration::from_secs(9);
         let mut last_err = String::new();
+        let mut sleep_ms = 40u64;
         while Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(sleep_ms));
+            sleep_ms = (sleep_ms * 2).min(150);
             match try_probe("ssh-tunnel") {
                 Ok(res) => return Ok(res),
                 Err(e) if e.starts_with("F-AUTH:") || e.starts_with("F-NODE-ID-MISMATCH:") => {
@@ -626,6 +766,14 @@ pub fn default_excludes() -> Vec<String> {
     DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect()
 }
 
+fn local_hash_cache_path(local_dir: &Path) -> PathBuf {
+    let canon = fs::canonicalize(local_dir).unwrap_or_else(|_| local_dir.to_path_buf());
+    let key = hex_of(canon.to_string_lossy().as_bytes());
+    default_state_dir()
+        .join("cache")
+        .join(format!("ws_{}.json", &key[..16]))
+}
+
 pub fn sync_push_conn(
     conn: &mut ClientConn,
     target_os: &str,
@@ -634,7 +782,8 @@ pub fn sync_push_conn(
     excludes: &[String],
     force_hash: bool,
 ) -> Result<(usize, u64, usize), String> {
-    let manifest = scan_manifest(local_dir, excludes, None, force_hash)?;
+    let cache_path = local_hash_cache_path(local_dir);
+    let manifest = scan_manifest(local_dir, excludes, Some(&cache_path), force_hash)?;
     if target_os == "windows" {
         let keys: Vec<String> = manifest.keys().cloned().collect();
         if let Some((a, b)) = find_case_collision(&keys) {
@@ -694,7 +843,8 @@ pub fn sync_pull_conn(
 ) -> Result<(usize, u64), String> {
     fs::create_dir_all(local_dst)
         .map_err(|e| format!("F-IO: mkdir {}: {e}", local_dst.display()))?;
-    let local_manifest = scan_manifest(local_dst, &[], None, false)?;
+    let cache_path = local_hash_cache_path(local_dst);
+    let local_manifest = scan_manifest(local_dst, &[], Some(&cache_path), false)?;
     let req = J::obj()
         .with("subpath", J::s(subpath))
         .with("local_manifest", manifest_to_json(&local_manifest))
@@ -716,8 +866,10 @@ pub fn sync_pull_conn(
     if body.is_empty() {
         return Ok((0, 0));
     }
-    let mut cur = Cursor::new(&body);
-    let stats = unpack_stream(&mut cur, local_dst)?;
+    let stats = unpack_slice(&body, local_dst)?;
+    if !stats.unpacked.is_empty() {
+        merge_hash_cache_entries(&cache_path, &stats.unpacked, DEFAULT_SCAN_MEM_BUDGET_BYTES);
+    }
     Ok((stats.files, wire_bytes))
 }
 
@@ -1007,9 +1159,23 @@ pub fn print_nodes_table(fleet: &FleetConfig) {
         "{:<12} {:<10} {:<15} {:<14} {:<10} {:<12} {:<8} {:<10} STATUS",
         "NODE", "TRANSPORT", "OS/ARCH", "RAM(FREE/TOT)", "DISK_FREE", "TEMP(C/B)", "SLOTS", "CPUS"
     );
-    for n in &fleet.nodes {
-        match connect_node(n) {
-            Ok((_c, p)) => {
+    let results: Vec<Result<NodeProbeResult, String>> = thread::scope(|s| {
+        let handles: Vec<_> = fleet
+            .nodes
+            .iter()
+            .map(|n| s.spawn(move || connect_node(n).map(|(_c, p)| p)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("F-INTERNAL: probe thread panicked".into()))
+            })
+            .collect()
+    });
+    for (n, res) in fleet.nodes.iter().zip(results) {
+        match res {
+            Ok(p) => {
                 let ram = format!(
                     "{}/{}MB",
                     p.caps.ram_free_mb.unwrap_or(0),

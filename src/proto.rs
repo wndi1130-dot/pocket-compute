@@ -4,15 +4,17 @@
 
 use crate::json::{parse_json_bounded, J};
 use crate::lz4::{compress_block, decompress_block};
-use crate::platform::{atomic_replace, ensure_no_reparse_in_tree, free_disk_mb, is_reparse_point};
-use crate::sha256::{hex_of_file, Sha256};
+use crate::platform::{
+    atomic_replace_batch, ensure_no_reparse_in_tree, free_disk_mb, is_reparse_point, sync_dirs,
+};
+use crate::sha256::{hex_of_file, hex_of_file_with_buf, Sha256};
 use crate::vsm::safe_rel_path;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -227,13 +229,45 @@ pub fn save_hash_cache_bounded(cache_path: &Path, man: &Manifest, writer_buf_byt
         });
     if write_res.is_ok() {
         if cache_path_safe(cache_path) {
-            let _ = atomic_replace(&tmp, cache_path);
+            let _ = atomic_replace_batch(&tmp, cache_path);
         } else {
             let _ = fs::remove_file(&tmp);
         }
     } else {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+/// Incrementally merges newly unpacked file entries into an existing `hash_cache.json`
+/// instead of deleting the entire cache on upload, so the very next `diff` hits 100% cache.
+pub fn merge_hash_cache_entries(
+    cache_path: &Path,
+    updates: &[(String, FileEntry)],
+    max_mem_bytes: usize,
+) {
+    if updates.is_empty() || !cache_path_safe(cache_path) {
+        return;
+    }
+    let mut mem_used = 0usize;
+    let existing = load_hash_cache_bounded(cache_path, &mut mem_used, max_mem_bytes);
+    let mut merged = Manifest::new();
+    for (rel, (size, mtime_ns, sha256)) in existing {
+        merged.insert(
+            rel,
+            FileEntry {
+                size,
+                mtime_ns,
+                sha256,
+            },
+        );
+    }
+    for (rel, entry) in updates {
+        if merged.len() >= MAX_PACK_FILES && !merged.contains_key(rel) {
+            break;
+        }
+        merged.insert(rel.clone(), entry.clone());
+    }
+    save_hash_cache_bounded(cache_path, &merged, 64 * 1024);
 }
 
 pub fn scan_manifest(
@@ -326,6 +360,7 @@ pub fn scan_manifest_bounded(
     }
 
     let mut stack = vec![root.to_path_buf()];
+    let mut pending_hash: Vec<(String, PathBuf, u64, u64)> = Vec::new();
     charge_scan_mem(
         &mut mem_used,
         max_mem_bytes,
@@ -366,7 +401,7 @@ pub fn scan_manifest_bounded(
                 if !safe_rel_path(&rel) {
                     continue;
                 }
-                if man.len() >= MAX_PACK_FILES {
+                if man.len() + pending_hash.len() >= MAX_PACK_FILES {
                     return Err(format!("F-LIMIT: workspace exceeds {MAX_PACK_FILES} files"));
                 }
                 charge_scan_mem(
@@ -377,27 +412,101 @@ pub fn scan_manifest_bounded(
                 let meta = ent.metadata().map_err(|e| format!("F-INPUT: {e}"))?;
                 let sz = meta.len();
                 let mt = mtime_ns_of(&meta);
-                let h = match cache.get(&rel) {
-                    Some((csz, cmt, ch)) if *csz == sz && *cmt == mt => ch.clone(),
-                    _ => hex_of_file(&path)
-                        .map_err(|e| format!("F-INPUT: {}: {e}", path.display()))?,
-                };
-                man.insert(
-                    rel,
-                    FileEntry {
-                        size: sz,
-                        mtime_ns: mt,
-                        sha256: h,
-                    },
-                );
+                if let Some((csz, cmt, ch)) = cache.get(&rel) {
+                    if *csz == sz && *cmt == mt {
+                        man.insert(
+                            rel,
+                            FileEntry {
+                                size: sz,
+                                mtime_ns: mt,
+                                sha256: ch.clone(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+                pending_hash.push((rel, path, sz, mt));
             }
         }
     }
+    let cache_had_len = cache.len();
     drop(cache);
     drop(stack);
-    if let Some(cp) = cache_path {
-        if writer_buf > 0 {
-            save_hash_cache_bounded(cp, &man, writer_buf);
+    let cache_dirty = !pending_hash.is_empty() || man.len() + pending_hash.len() != cache_had_len;
+
+    if pending_hash.len() >= 4 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8)
+            .min(pending_hash.len());
+        let next_idx = AtomicUsize::new(0);
+        let results: Mutex<Vec<(String, FileEntry)>> =
+            Mutex::new(Vec::with_capacity(pending_hash.len()));
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut local = Vec::new();
+                    loop {
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= pending_hash.len() {
+                            break;
+                        }
+                        let (ref rel, ref path, sz, mt) = pending_hash[i];
+                        match hex_of_file_with_buf(path, &mut buf) {
+                            Ok(h) => local.push((
+                                rel.clone(),
+                                FileEntry {
+                                    size: sz,
+                                    mtime_ns: mt,
+                                    sha256: h,
+                                },
+                            )),
+                            Err(e) => {
+                                *first_err.lock().unwrap() =
+                                    Some(format!("F-INPUT: {}: {e}", path.display()));
+                                break;
+                            }
+                        }
+                    }
+                    if !local.is_empty() {
+                        results.lock().unwrap().extend(local);
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        for (rel, entry) in results.into_inner().unwrap() {
+            man.insert(rel, entry);
+        }
+    } else if !pending_hash.is_empty() {
+        let mut buf = vec![0u8; 64 * 1024];
+        for (rel, path, sz, mt) in pending_hash {
+            let h = hex_of_file_with_buf(&path, &mut buf)
+                .map_err(|e| format!("F-INPUT: {}: {e}", path.display()))?;
+            man.insert(
+                rel,
+                FileEntry {
+                    size: sz,
+                    mtime_ns: mt,
+                    sha256: h,
+                },
+            );
+        }
+    }
+
+    if cache_dirty {
+        if let Some(cp) = cache_path {
+            if writer_buf > 0 {
+                save_hash_cache_bounded(cp, &man, writer_buf);
+            }
         }
     }
     Ok(man)
@@ -460,6 +569,7 @@ pub struct PackStats {
     pub files: usize,
     pub raw_bytes: u64,
     pub wire_bytes: u64,
+    pub unpacked: Vec<(String, FileEntry)>,
 }
 
 /// Grows `out` amortized-O(1) while strictly guaranteeing `out.capacity() <= max_wire_bytes` (R3-06).
@@ -499,6 +609,64 @@ pub fn join_rel(root: &Path, rel: &str) -> PathBuf {
     p
 }
 
+fn pack_single_record(
+    p: &Path,
+    rel: &str,
+    entry: &FileEntry,
+    buf: &mut [u8],
+    out: &mut Vec<u8>,
+    max_wire_bytes: usize,
+) -> Result<(), String> {
+    let mut f = File::open(p).map_err(|e| format!("F-INPUT: {}: {e}", p.display()))?;
+    let rel_b = rel.as_bytes();
+    let hdr_need = 4 + rel_b.len() + 8 + 64 + 4;
+    reserve_bounded(out, hdr_need, max_wire_bytes)?;
+    out.extend_from_slice(&(rel_b.len() as u32).to_le_bytes());
+    out.extend_from_slice(rel_b);
+    out.extend_from_slice(&entry.size.to_le_bytes());
+    out.extend_from_slice(entry.sha256.as_bytes());
+
+    let skip_comp = is_already_compressed_ext(rel);
+    let expected_chunks = if entry.size == 0 {
+        0u32
+    } else {
+        entry.size.div_ceil(CHUNK_SIZE as u64) as u32
+    };
+    out.extend_from_slice(&expected_chunks.to_le_bytes());
+
+    let mut remaining = entry.size;
+    let mut chunks_written = 0u32;
+    while remaining > 0 {
+        let want = (remaining as usize).min(CHUNK_SIZE);
+        f.read_exact(&mut buf[..want])
+            .map_err(|e| format!("F-INPUT: file changed while packing {}: {e}", p.display()))?;
+        let slice = &buf[..want];
+        let comp_buf: Vec<u8>;
+        let (flag, payload): (u8, &[u8]) = if !skip_comp && want >= 64 {
+            comp_buf = compress_block(slice);
+            if comp_buf.len() + 16 < want {
+                (1, &comp_buf)
+            } else {
+                (0, slice)
+            }
+        } else {
+            (0, slice)
+        };
+        let chunk_need = 9 + payload.len();
+        reserve_bounded(out, chunk_need, max_wire_bytes)?;
+        out.push(flag);
+        out.extend_from_slice(&(want as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        remaining -= want as u64;
+        chunks_written += 1;
+    }
+    if chunks_written != expected_chunks {
+        return Err("F-INTERNAL: chunk count mismatch".into());
+    }
+    Ok(())
+}
+
 pub fn pack_files_to_vec(
     root: &Path,
     rels: &[String],
@@ -508,17 +676,9 @@ pub fn pack_files_to_vec(
     if rels.len() > MAX_PACK_FILES {
         return Err(format!("F-LIMIT: file count exceeds {MAX_PACK_FILES}"));
     }
-    let init_cap = (64 * 1024).min(max_wire_bytes);
-    let mut out = Vec::new();
-    out.try_reserve_exact(init_cap)
-        .map_err(|_| "F-LIMIT: out of memory initializing pack buffer".to_string())?;
-    reserve_bounded(&mut out, 9, max_wire_bytes)?;
-    out.extend_from_slice(OCPK_MAGIC);
-    out.extend_from_slice(&(rels.len() as u32).to_le_bytes());
-
     let single_file = root.is_file();
     let mut raw_bytes = 0u64;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut tasks: Vec<(PathBuf, &str, &FileEntry)> = Vec::with_capacity(rels.len());
 
     for rel in rels {
         if !safe_rel_path(rel) {
@@ -530,6 +690,12 @@ pub fn pack_files_to_vec(
         if entry.size > MAX_SINGLE_FILE_BYTES {
             return Err(format!("F-LIMIT: file too large: {rel}"));
         }
+        raw_bytes = raw_bytes
+            .checked_add(entry.size)
+            .ok_or("F-LIMIT: total pack size overflow")?;
+        if raw_bytes > MAX_TOTAL_UNPACK_BYTES {
+            return Err("F-LIMIT: total pack size exceeds quota".into());
+        }
         let p: PathBuf = if single_file {
             if is_reparse_point(root) {
                 return Err(format!("F-SCOPE: reparse point: {}", root.display()));
@@ -539,58 +705,71 @@ pub fn pack_files_to_vec(
             ensure_no_reparse_in_tree(root, rel)?;
             join_rel(root, rel)
         };
-        let mut f = File::open(&p).map_err(|e| format!("F-INPUT: {}: {e}", p.display()))?;
-        let rel_b = rel.as_bytes();
-        let hdr_need = 4 + rel_b.len() + 8 + 64 + 4;
-        reserve_bounded(&mut out, hdr_need, max_wire_bytes)?;
-        out.extend_from_slice(&(rel_b.len() as u32).to_le_bytes());
-        out.extend_from_slice(rel_b);
-        out.extend_from_slice(&entry.size.to_le_bytes());
-        out.extend_from_slice(entry.sha256.as_bytes());
+        tasks.push((p, rel.as_str(), entry));
+    }
 
-        let skip_comp = is_already_compressed_ext(rel);
-        let expected_chunks = if entry.size == 0 {
-            0u32
-        } else {
-            entry.size.div_ceil(CHUNK_SIZE as u64) as u32
-        };
-        out.extend_from_slice(&expected_chunks.to_le_bytes());
+    let init_cap = (64 * 1024).min(max_wire_bytes);
+    let mut out = Vec::new();
+    out.try_reserve_exact(init_cap)
+        .map_err(|_| "F-LIMIT: out of memory initializing pack buffer".to_string())?;
+    reserve_bounded(&mut out, 9, max_wire_bytes)?;
+    out.extend_from_slice(OCPK_MAGIC);
+    out.extend_from_slice(&(rels.len() as u32).to_le_bytes());
 
-        let mut remaining = entry.size;
-        let mut chunks_written = 0u32;
-        while remaining > 0 {
-            let want = (remaining as usize).min(CHUNK_SIZE);
-            f.read_exact(&mut buf[..want])
-                .map_err(|e| format!("F-INPUT: file changed while packing {}: {e}", p.display()))?;
-            let slice = &buf[..want];
-            let comp_buf: Vec<u8>;
-            let (flag, payload): (u8, &[u8]) = if !skip_comp && want >= 64 {
-                comp_buf = compress_block(slice);
-                if comp_buf.len() + 16 < want {
-                    (1, &comp_buf)
-                } else {
-                    (0, slice)
-                }
-            } else {
-                (0, slice)
-            };
-            let chunk_need = 9 + payload.len();
-            reserve_bounded(&mut out, chunk_need, max_wire_bytes)?;
-            out.push(flag);
-            out.extend_from_slice(&(want as u32).to_le_bytes());
-            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            out.extend_from_slice(payload);
-            remaining -= want as u64;
-            chunks_written += 1;
+    if tasks.len() >= 4 && !single_file {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8)
+            .min(tasks.len());
+        let next_idx = AtomicUsize::new(0);
+        let packed_slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(vec![None; tasks.len()]);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut buf = vec![0u8; CHUNK_SIZE];
+                    loop {
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= tasks.len() {
+                            break;
+                        }
+                        let (ref p, rel, entry) = tasks[i];
+                        let mut rec =
+                            Vec::with_capacity((entry.size as usize).min(64 * 1024) + 128);
+                        match pack_single_record(p, rel, entry, &mut buf, &mut rec, max_wire_bytes)
+                        {
+                            Ok(()) => {
+                                packed_slots.lock().unwrap()[i] = Some(rec);
+                            }
+                            Err(e) => {
+                                *first_err.lock().unwrap() = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
         }
-        if chunks_written != expected_chunks {
-            return Err("F-INTERNAL: chunk count mismatch".into());
+        let slots = packed_slots.into_inner().unwrap();
+        let total_rec_bytes: usize = slots
+            .iter()
+            .map(|o| o.as_ref().map(|v| v.len()).unwrap_or(0))
+            .sum();
+        reserve_bounded(&mut out, total_rec_bytes, max_wire_bytes)?;
+        for rec in slots.into_iter().flatten() {
+            out.extend_from_slice(&rec);
         }
-        raw_bytes = raw_bytes
-            .checked_add(entry.size)
-            .ok_or("F-LIMIT: total pack size overflow")?;
-        if raw_bytes > MAX_TOTAL_UNPACK_BYTES {
-            return Err("F-LIMIT: total pack size exceeds quota".into());
+    } else {
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        for (p, rel, entry) in tasks {
+            pack_single_record(&p, rel, entry, &mut buf, &mut out, max_wire_bytes)?;
         }
     }
 
@@ -601,6 +780,7 @@ pub fn pack_files_to_vec(
             files: rels.len(),
             raw_bytes,
             wire_bytes,
+            unpacked: Vec::new(),
         },
     ))
 }
@@ -704,6 +884,9 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
     let mut disk_guard = DiskReserveGuard::new();
     let mut total_raw = 0u64;
     let mut wire_bytes = 9u64;
+    let mut wire_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut unpacked: Vec<(String, FileEntry)> = Vec::with_capacity(file_count);
 
     for _ in 0..file_count {
         let rel_len = read_u32_le(&mut r)? as usize;
@@ -751,9 +934,12 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
         ensure_no_reparse_in_tree(dest_root, &rel)?;
         let target = join_rel(dest_root, &rel);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("F-IO: mkdir {}: {e}", parent.display()))?;
-            ensure_no_reparse_in_tree(dest_root, &rel)?;
+            if !touched_dirs.contains(parent) {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("F-IO: mkdir {}: {e}", parent.display()))?;
+                ensure_no_reparse_in_tree(dest_root, &rel)?;
+                touched_dirs.insert(parent.to_path_buf());
+            }
         }
 
         let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -793,23 +979,27 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
                         "F-PAYLOAD-INTEGRITY: chunk sum {next_got} exceeds declared raw_size {raw_size} for {rel}"
                     ));
                 }
-                let mut wire_buf = vec![0u8; wire_chunk_len];
-                r.read_exact(&mut wire_buf)
+                wire_buf.resize(wire_chunk_len, 0);
+                r.read_exact(&mut wire_buf[..wire_chunk_len])
                     .map_err(|e| format!("F-PAYLOAD-INTEGRITY: truncated chunk body: {e}"))?;
                 wire_bytes += 9 + wire_chunk_len as u64;
 
-                let plain = match flag_b[0] {
+                let decomp_buf: Vec<u8>;
+                let plain: &[u8] = match flag_b[0] {
                     0 => {
                         if wire_chunk_len != raw_chunk_len {
                             return Err("F-PAYLOAD-INTEGRITY: raw chunk length mismatch".into());
                         }
-                        wire_buf
+                        &wire_buf[..wire_chunk_len]
                     }
-                    1 => decompress_block(&wire_buf, raw_chunk_len)?,
+                    1 => {
+                        decomp_buf = decompress_block(&wire_buf[..wire_chunk_len], raw_chunk_len)?;
+                        &decomp_buf
+                    }
                     other => return Err(format!("F-PAYLOAD-INTEGRITY: unknown flag {other}")),
                 };
-                hasher.update(&plain);
-                f.write_all(&plain)
+                hasher.update(plain);
+                f.write_all(plain)
                     .map_err(|e| format!("F-IO: write {}: {e}", part.display()))?;
                 got_bytes = next_got;
             }
@@ -829,7 +1019,7 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
             if target.exists() && is_reparse_point(&target) {
                 return Err(format!("F-SCOPE: target is reparse point: {rel}"));
             }
-            atomic_replace(&part, &target)?;
+            atomic_replace_batch(&part, &target)?;
             Ok(())
         })();
 
@@ -837,14 +1027,301 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
             let _ = fs::remove_file(&part);
             return Err(e);
         }
+        if let Ok(meta) = fs::metadata(&target) {
+            unpacked.push((
+                rel,
+                FileEntry {
+                    size: raw_size,
+                    mtime_ns: mtime_ns_of(&meta),
+                    sha256: expected_sha,
+                },
+            ));
+        }
         disk_guard.release_written(reserve_sz);
         total_raw = projected;
+    }
+
+    if !touched_dirs.is_empty() {
+        let dirs_vec: Vec<PathBuf> = touched_dirs.into_iter().collect();
+        sync_dirs(&dirs_vec);
     }
 
     Ok(PackStats {
         files: file_count,
         raw_bytes: total_raw,
         wire_bytes,
+        unpacked,
+    })
+}
+
+/// Zero-copy indexed, multi-threaded OCPK1 unpacker for in-memory upload/pull buffers.
+/// Pass 1 validates all headers, reserves batch disk headroom ONCE (`statvfs` x1), and creates/verifies
+/// unique parent dirs ONCE (`openat` x1 per dir). Pass 2 runs LZ4 decompression, SHA-256 verification,
+/// `.ocpart` write, and atomic rename in parallel across CPU cores. Pass 3 fsyncs unique dirs once.
+pub fn unpack_slice(data: &[u8], dest_root: &Path) -> Result<PackStats, String> {
+    if data.len() < 9 {
+        return Err("F-PAYLOAD-INTEGRITY: truncated OCPK1 header".into());
+    }
+    if &data[0..5] != OCPK_MAGIC {
+        return Err("F-PAYLOAD-INTEGRITY: bad OCPK1 magic".into());
+    }
+    let file_count = u32::from_le_bytes([data[5], data[6], data[7], data[8]]) as usize;
+    if file_count > MAX_PACK_FILES {
+        return Err(format!(
+            "F-LIMIT: file_count {file_count} > {MAX_PACK_FILES}"
+        ));
+    }
+    if file_count < 4 {
+        return unpack_stream(std::io::Cursor::new(data), dest_root);
+    }
+    fs::create_dir_all(dest_root)
+        .map_err(|e| format!("F-IO: mkdir {}: {e}", dest_root.display()))?;
+    if is_reparse_point(dest_root) {
+        return Err(format!(
+            "F-SCOPE: dest_root is reparse point: {}",
+            dest_root.display()
+        ));
+    }
+
+    struct IndexedFile<'a> {
+        rel: String,
+        target: PathBuf,
+        raw_size: u64,
+        expected_sha: String,
+        chunks: Vec<(u8, usize, &'a [u8])>,
+    }
+
+    let mut pos = 9usize;
+    let take = |pos: &mut usize, n: usize, label: &str| -> Result<&[u8], String> {
+        let end = pos
+            .checked_add(n)
+            .ok_or_else(|| format!("F-PAYLOAD-INTEGRITY: offset overflow at {label}"))?;
+        if end > data.len() {
+            return Err(format!("F-PAYLOAD-INTEGRITY: truncated {label}"));
+        }
+        let s = &data[*pos..end];
+        *pos = end;
+        Ok(s)
+    };
+
+    let mut items: Vec<IndexedFile<'_>> = Vec::with_capacity(file_count);
+    let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut total_raw = 0u64;
+    let mut total_reserve = 0u64;
+
+    // Pass 1: Zero-copy parse, quota validation, deduplicated dir creation & symlink verification
+    for _ in 0..file_count {
+        let b4 = take(&mut pos, 4, "rel_len")?;
+        let rel_len = u32::from_le_bytes([b4[0], b4[1], b4[2], b4[3]]) as usize;
+        if rel_len == 0 || rel_len > 1024 {
+            return Err("F-PAYLOAD-INTEGRITY: invalid rel_len".into());
+        }
+        let rel_b = take(&mut pos, rel_len, "rel")?;
+        let rel = std::str::from_utf8(rel_b)
+            .map_err(|_| "F-PAYLOAD-INTEGRITY: non-UTF8 rel path".to_string())?
+            .to_string();
+        if !safe_rel_path(&rel) {
+            return Err(format!("F-SCOPE: forbidden path in stream: {rel}"));
+        }
+        let b8 = take(&mut pos, 8, "raw_size")?;
+        let raw_size = u64::from_le_bytes([b8[0], b8[1], b8[2], b8[3], b8[4], b8[5], b8[6], b8[7]]);
+        if raw_size > MAX_SINGLE_FILE_BYTES {
+            return Err(format!("F-LIMIT: file {rel} exceeds single-file cap"));
+        }
+        total_raw = total_raw
+            .checked_add(raw_size)
+            .ok_or("F-LIMIT: cumulative unpack size overflow")?;
+        if total_raw > MAX_TOTAL_UNPACK_BYTES {
+            return Err(format!(
+                "F-LIMIT: cumulative unpack size {total_raw} exceeds cap {MAX_TOTAL_UNPACK_BYTES}"
+            ));
+        }
+        let reserve_sz = raw_size.max(4096).div_ceil(4096).saturating_mul(4096);
+        total_reserve = total_reserve
+            .checked_add(reserve_sz)
+            .ok_or("F-LIMIT: disk reservation overflow")?;
+
+        let hex_b = take(&mut pos, 64, "sha256")?;
+        let expected_sha = std::str::from_utf8(hex_b)
+            .map_err(|_| "F-PAYLOAD-INTEGRITY: non-ASCII sha256".to_string())?
+            .to_ascii_lowercase();
+        let cc_b = take(&mut pos, 4, "chunk_count")?;
+        let chunk_count = u32::from_le_bytes([cc_b[0], cc_b[1], cc_b[2], cc_b[3]]);
+        if chunk_count > MAX_CHUNKS_PER_FILE {
+            return Err(format!(
+                "F-LIMIT: chunk_count {chunk_count} > {MAX_CHUNKS_PER_FILE}"
+            ));
+        }
+
+        let mut chunks = Vec::with_capacity(chunk_count as usize);
+        let mut got_bytes = 0u64;
+        for _ in 0..chunk_count {
+            let flag = take(&mut pos, 1, "flag")?[0];
+            let rc_b = take(&mut pos, 4, "raw_chunk_len")?;
+            let wc_b = take(&mut pos, 4, "wire_chunk_len")?;
+            let raw_chunk_len = u32::from_le_bytes([rc_b[0], rc_b[1], rc_b[2], rc_b[3]]) as usize;
+            let wire_chunk_len = u32::from_le_bytes([wc_b[0], wc_b[1], wc_b[2], wc_b[3]]) as usize;
+            if raw_chunk_len > CHUNK_SIZE * 2 || wire_chunk_len > CHUNK_SIZE * 2 {
+                return Err("F-PAYLOAD-INTEGRITY: oversized chunk".into());
+            }
+            got_bytes = got_bytes
+                .checked_add(raw_chunk_len as u64)
+                .ok_or("F-LIMIT: file size overflow")?;
+            if got_bytes > raw_size {
+                return Err(format!(
+                    "F-PAYLOAD-INTEGRITY: chunk sum {got_bytes} exceeds declared raw_size {raw_size} for {rel}"
+                ));
+            }
+            let payload = take(&mut pos, wire_chunk_len, "chunk body")?;
+            chunks.push((flag, raw_chunk_len, payload));
+        }
+        if got_bytes != raw_size {
+            return Err(format!(
+                "F-PAYLOAD-INTEGRITY: size mismatch for {rel} ({got_bytes} != {raw_size})"
+            ));
+        }
+
+        let target = join_rel(dest_root, &rel);
+        if let Some(parent) = target.parent() {
+            if !touched_dirs.contains(parent) {
+                ensure_no_reparse_in_tree(dest_root, &rel)?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("F-IO: mkdir {}: {e}", parent.display()))?;
+                ensure_no_reparse_in_tree(dest_root, &rel)?;
+                touched_dirs.insert(parent.to_path_buf());
+            }
+        }
+        items.push(IndexedFile {
+            rel,
+            target,
+            raw_size,
+            expected_sha,
+            chunks,
+        });
+    }
+
+    let mut disk_guard = DiskReserveGuard::new();
+    disk_guard.reserve_more(dest_root, total_reserve)?;
+
+    // Pass 2: Parallel LZ4 decompress + SHA-256 verify + .ocpart write + atomic rename
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 6)
+        .min(items.len());
+    let next_idx = AtomicUsize::new(0);
+    let unpacked_out: Mutex<Vec<(String, FileEntry)>> = Mutex::new(Vec::with_capacity(items.len()));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let pid = std::process::id();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut local_unpacked = Vec::new();
+                loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let item = &items[i];
+                    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let part = item.target.with_file_name(format!(
+                        "{}.{}.{}.ocpart",
+                        item.target
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        pid,
+                        seq
+                    ));
+                    let res: Result<(), String> = (|| {
+                        let mut f = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&part)
+                            .map_err(|e| format!("F-IO: create_new {}: {e}", part.display()))?;
+                        let mut hasher = Sha256::new();
+                        for &(flag, raw_chunk_len, payload) in &item.chunks {
+                            let decomp_buf: Vec<u8>;
+                            let plain: &[u8] = match flag {
+                                0 => {
+                                    if payload.len() != raw_chunk_len {
+                                        return Err(
+                                            "F-PAYLOAD-INTEGRITY: raw chunk length mismatch".into(),
+                                        );
+                                    }
+                                    payload
+                                }
+                                1 => {
+                                    decomp_buf = decompress_block(payload, raw_chunk_len)?;
+                                    &decomp_buf
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "F-PAYLOAD-INTEGRITY: unknown flag {other}"
+                                    ))
+                                }
+                            };
+                            hasher.update(plain);
+                            f.write_all(plain)
+                                .map_err(|e| format!("F-IO: write {}: {e}", part.display()))?;
+                        }
+                        f.flush()
+                            .map_err(|e| format!("F-IO: flush {}: {e}", part.display()))?;
+                        drop(f);
+
+                        if hasher.hex() != item.expected_sha {
+                            return Err(format!(
+                                "F-PAYLOAD-INTEGRITY: sha256 mismatch for {}",
+                                item.rel
+                            ));
+                        }
+                        if item.target.exists() && is_reparse_point(&item.target) {
+                            return Err(format!("F-SCOPE: target is reparse point: {}", item.rel));
+                        }
+                        atomic_replace_batch(&part, &item.target)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let _ = fs::remove_file(&part);
+                        *first_err.lock().unwrap() = Some(e);
+                        break;
+                    }
+                    if let Ok(meta) = fs::metadata(&item.target) {
+                        local_unpacked.push((
+                            item.rel.clone(),
+                            FileEntry {
+                                size: item.raw_size,
+                                mtime_ns: mtime_ns_of(&meta),
+                                sha256: item.expected_sha.clone(),
+                            },
+                        ));
+                    }
+                }
+                if !local_unpacked.is_empty() {
+                    unpacked_out.lock().unwrap().extend(local_unpacked);
+                }
+            });
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    if !touched_dirs.is_empty() {
+        let dirs_vec: Vec<PathBuf> = touched_dirs.into_iter().collect();
+        sync_dirs(&dirs_vec);
+    }
+
+    Ok(PackStats {
+        files: file_count,
+        raw_bytes: total_raw,
+        wire_bytes: pos as u64,
+        unpacked: unpacked_out.into_inner().unwrap(),
     })
 }
 
@@ -1059,12 +1536,19 @@ pub fn write_http_response<W: Write>(
         _ => "Status",
     };
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    write!(
-        w,
+    let hdr = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
-    )?;
-    w.write_all(body)?;
+    );
+    if body.len() <= 64 * 1024 {
+        let mut frame = Vec::with_capacity(hdr.len() + body.len());
+        frame.extend_from_slice(hdr.as_bytes());
+        frame.extend_from_slice(body);
+        w.write_all(&frame)?;
+    } else {
+        w.write_all(hdr.as_bytes())?;
+        w.write_all(body)?;
+    }
     w.flush()
 }
 
@@ -1077,12 +1561,19 @@ pub fn send_http_request<W: Write, R: BufRead>(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<HttpResponse> {
-    write!(
-        writer,
+    let hdr = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         body.len()
-    )?;
-    if !body.is_empty() {
+    );
+    if body.is_empty() {
+        writer.write_all(hdr.as_bytes())?;
+    } else if body.len() <= 64 * 1024 {
+        let mut frame = Vec::with_capacity(hdr.len() + body.len());
+        frame.extend_from_slice(hdr.as_bytes());
+        frame.extend_from_slice(body);
+        writer.write_all(&frame)?;
+    } else {
+        writer.write_all(hdr.as_bytes())?;
         writer.write_all(body)?;
     }
     writer.flush()?;
@@ -1158,6 +1649,49 @@ mod tests {
         let last = corrupt.len() - 5;
         corrupt[last] ^= 0xff;
         assert!(unpack_stream(Cursor::new(&corrupt), &base.join("bad")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_pack_and_unpack_slice_roundtrip_and_corruption_check() {
+        let base = std::env::temp_dir().join(format!("pcompute_par_ocpk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join("nested/한글")).unwrap();
+        let payload = "{\"k\":\"val\",\"nums\":[1,2,3,4,5,6,7,8]}\n".repeat(400);
+        for i in 0..16 {
+            let p = if i % 2 == 0 {
+                src.join(format!("f_{i:02}.json"))
+            } else {
+                src.join("nested/한글").join(format!("문서_{i:02}.txt"))
+            };
+            fs::write(&p, format!("{payload}// id={i}")).unwrap();
+        }
+        let cache_file = base.join("client.cache.json");
+        let man = scan_manifest(&src, &[], Some(&cache_file), false).unwrap();
+        assert_eq!(man.len(), 16);
+        assert!(cache_file.exists());
+        // Second scan hits 100% cache cleanly
+        let man_cached = scan_manifest(&src, &[], Some(&cache_file), false).unwrap();
+        assert!(diff_needed(&man, &man_cached).is_empty());
+
+        let rels: Vec<String> = man.keys().cloned().collect();
+        let (wire, pstats) = pack_files_to_vec(&src, &rels, &man, MAX_UPLOAD_BODY_BYTES).unwrap();
+        let ustats = unpack_slice(&wire, &dst).unwrap();
+        assert_eq!(ustats.files, 16);
+        assert_eq!(ustats.unpacked.len(), 16);
+        assert_eq!(ustats.raw_bytes, pstats.raw_bytes);
+
+        let man2 = scan_manifest(&dst, &[], None, true).unwrap();
+        assert!(diff_needed(&man, &man2).is_empty());
+
+        // Corrupt a byte in the last payload chunk -> parallel unpack MUST reject!
+        let mut corrupt = wire.clone();
+        let last = corrupt.len() - 3;
+        corrupt[last] ^= 0x55;
+        assert!(unpack_slice(&corrupt, &base.join("bad_par")).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

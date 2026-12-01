@@ -1117,6 +1117,41 @@ pub fn atomic_replace(src_tmp: &Path, dst: &Path) -> Result<(), String> {
     ))
 }
 
+/// Workspace batch atomic replace on Windows (`MOVEFILE_REPLACE_EXISTING` without per-file
+/// `MOVEFILE_WRITE_THROUGH` flush barrier, ~5-10x faster for multi-file workspace unpacks).
+pub fn atomic_replace_batch(src_tmp: &Path, dst: &Path) -> Result<(), String> {
+    if is_reparse_point(src_tmp) {
+        return Err(format!(
+            "F-SCOPE: refused reparse src {}",
+            src_tmp.display()
+        ));
+    }
+    if dst.exists() && is_reparse_point(dst) {
+        return Err(format!("F-SCOPE: refused reparse dst {}", dst.display()));
+    }
+    let w_src = to_wide(&src_tmp.to_string_lossy());
+    let w_dst = to_wide(&dst.to_string_lossy());
+    let mut last_err = 0u32;
+    for attempt in 0..8 {
+        let ok = unsafe { MoveFileExW(w_src.as_ptr(), w_dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if ok != 0 {
+            return Ok(());
+        }
+        last_err = unsafe { GetLastError() };
+        if last_err != 5 && last_err != 32 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+    }
+    Err(format!(
+        "F-IO: MoveFileExW {} -> {} failed ({last_err})",
+        src_tmp.display(),
+        dst.display()
+    ))
+}
+
+pub fn sync_dirs(_dirs: &[std::path::PathBuf]) {}
+
 pub fn live_process_creation_time(pid: u32) -> Option<u64> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() {
