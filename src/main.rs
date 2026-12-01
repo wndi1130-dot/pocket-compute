@@ -123,7 +123,26 @@ fn resolve_daemon_root(opt: Option<String>) -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+fn ensure_windows_ssh_env() {
+    // Win32 OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`) silently exits 255 without logging
+    // if `PROGRAMDATA` is absent in stripped/allowlisted supervisor environments.
+    if std::env::var_os("PROGRAMDATA").is_none() {
+        let drive = std::env::var("SYSTEMDRIVE")
+            .or_else(|_| {
+                std::env::var("SYSTEMROOT")
+                    .ok()
+                    .and_then(|r| r.get(0..2).map(|s| s.to_string()))
+                    .ok_or(())
+            })
+            .unwrap_or_else(|_| "C:".into());
+        std::env::set_var("PROGRAMDATA", format!("{drive}\\ProgramData"));
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    ensure_windows_ssh_env();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() || raw[0] == "--help" || raw[0] == "-h" || raw[0] == "help" {
         usage();
