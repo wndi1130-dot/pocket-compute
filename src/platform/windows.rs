@@ -1150,7 +1150,9 @@ pub fn atomic_replace_batch(src_tmp: &Path, dst: &Path) -> Result<(), String> {
     ))
 }
 
-pub fn sync_dirs(_dirs: &[std::path::PathBuf]) {}
+pub fn sync_dirs(_dirs: &[std::path::PathBuf]) -> Result<(), String> {
+    Ok(())
+}
 
 pub fn live_process_creation_time(pid: u32) -> Option<u64> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };

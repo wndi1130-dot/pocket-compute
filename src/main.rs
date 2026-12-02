@@ -124,18 +124,29 @@ fn resolve_daemon_root(opt: Option<String>) -> PathBuf {
 }
 
 #[cfg(windows)]
+fn is_valid_win_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+#[cfg(windows)]
 fn ensure_windows_ssh_env() {
-    // Win32 OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`) silently exits 255 without logging
-    // if `PROGRAMDATA` is absent in stripped/allowlisted supervisor environments.
-    if std::env::var_os("PROGRAMDATA").is_none() {
+    // Win32 OpenSSH (`System32\OpenSSH\ssh.exe`) silently exits 255 without logging
+    // if `PROGRAMDATA` is absent or empty in stripped/allowlisted supervisor environments.
+    let needs_fix = std::env::var_os("PROGRAMDATA")
+        .map(|v| v.is_empty())
+        .unwrap_or(true);
+    if needs_fix {
         let drive = std::env::var("SYSTEMDRIVE")
-            .or_else(|_| {
+            .ok()
+            .filter(|d| is_valid_win_drive(d))
+            .or_else(|| {
                 std::env::var("SYSTEMROOT")
                     .ok()
                     .and_then(|r| r.get(0..2).map(|s| s.to_string()))
-                    .ok_or(())
+                    .filter(|d| is_valid_win_drive(d))
             })
-            .unwrap_or_else(|_| "C:".into());
+            .unwrap_or_else(|| "C:".into());
         std::env::set_var("PROGRAMDATA", format!("{drive}\\ProgramData"));
     }
 }

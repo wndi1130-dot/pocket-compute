@@ -340,56 +340,75 @@ fn find_adb_exe() -> Option<String> {
 
 /// Direct local ADB server TCP protocol (`127.0.0.1:5037`, <0.5ms vs ~25ms spawning `adb.exe`).
 /// Returns `None` if local ADB daemon is not running; `Some(Ok(payload))` on `OKAY`, `Some(Err(msg))` on `FAIL`.
+fn adb_read_exact_deadline(s: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> bool {
+    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    if rem.is_zero() {
+        return false;
+    }
+    let _ = s.set_read_timeout(Some(rem));
+    s.read_exact(buf).is_ok()
+}
+
+fn adb_read_fail_msg(s: &mut TcpStream, deadline: Instant, fallback: &str) -> String {
+    let mut lbuf = [0u8; 4];
+    if adb_read_exact_deadline(s, &mut lbuf, deadline) {
+        if let Ok(len) = usize::from_str_radix(std::str::from_utf8(&lbuf).unwrap_or("0"), 16) {
+            let mut msg = vec![0u8; len.min(4096)];
+            if adb_read_exact_deadline(s, &mut msg, deadline) {
+                return String::from_utf8_lossy(&msg).into_owned();
+            }
+        }
+    }
+    fallback.into()
+}
+
 fn adb_socket_query(cmd: &str, expect_len_prefix: bool) -> Option<Result<String, String>> {
     let addr: SocketAddr = "127.0.0.1:5037".parse().ok()?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
     let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
-    let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
     let req = format!("{:04x}{cmd}", cmd.len());
     s.write_all(req.as_bytes()).ok()?;
     let mut status = [0u8; 4];
-    s.read_exact(&mut status).ok()?;
+    if !adb_read_exact_deadline(&mut s, &mut status, deadline) {
+        return None;
+    }
     if &status == b"FAIL" {
-        let mut lbuf = [0u8; 4];
-        if s.read_exact(&mut lbuf).is_ok() {
-            if let Ok(len) = usize::from_str_radix(std::str::from_utf8(&lbuf).unwrap_or("0"), 16) {
-                let mut msg = vec![0u8; len.min(4096)];
-                let _ = s.read_exact(&mut msg);
-                return Some(Err(String::from_utf8_lossy(&msg).into_owned()));
-            }
-        }
-        return Some(Err("adb FAIL".into()));
+        return Some(Err(adb_read_fail_msg(&mut s, deadline, "adb FAIL")));
     }
     if &status != b"OKAY" {
         return None;
     }
     if !expect_len_prefix {
         // Commands like `host-serial:<s1>:forward:...` return a second 4-byte status (`OKAY` / `FAIL`).
+        // Fail closed unless the second status explicitly confirms `OKAY` (COS R2-P1).
         let mut status2 = [0u8; 4];
-        if s.read_exact(&mut status2).is_ok() && &status2 == b"FAIL" {
-            let mut lbuf = [0u8; 4];
-            let msg = if s.read_exact(&mut lbuf).is_ok() {
-                let len = usize::from_str_radix(std::str::from_utf8(&lbuf).unwrap_or("0"), 16)
-                    .unwrap_or(0);
-                let mut b = vec![0u8; len.min(4096)];
-                let _ = s.read_exact(&mut b);
-                String::from_utf8_lossy(&b).into_owned()
-            } else {
-                "forward failed".into()
-            };
-            return Some(Err(msg));
+        if !adb_read_exact_deadline(&mut s, &mut status2, deadline) {
+            return None;
         }
-        return Some(Ok(String::new()));
+        if &status2 == b"OKAY" {
+            return Some(Ok(String::new()));
+        }
+        if &status2 == b"FAIL" {
+            return Some(Err(adb_read_fail_msg(&mut s, deadline, "forward failed")));
+        }
+        return None;
     }
     let mut lbuf = [0u8; 4];
-    s.read_exact(&mut lbuf).ok()?;
+    if !adb_read_exact_deadline(&mut s, &mut lbuf, deadline) {
+        return None;
+    }
     let len = usize::from_str_radix(std::str::from_utf8(&lbuf).ok()?, 16).ok()?;
     if len > 256 * 1024 {
         return Some(Err("adb response too large".into()));
     }
     let mut body = vec![0u8; len];
-    s.read_exact(&mut body).ok()?;
+    if !adb_read_exact_deadline(&mut s, &mut body, deadline) {
+        return None;
+    }
     Some(Ok(String::from_utf8_lossy(&body).into_owned()))
 }
 
@@ -500,7 +519,23 @@ fn spawn_ssh_tunnel(node: &NodeConfig) -> Result<(), String> {
         return Err("F-NET: no ssh_host configured".into());
     };
     #[cfg(windows)]
-    let ssh_bin = r"C:\Windows\System32\OpenSSH\ssh.exe";
+    let ssh_bin_owned: String = {
+        let candidate = std::env::var("SYSTEMROOT")
+            .ok()
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                Path::new(&r)
+                    .join("System32")
+                    .join("OpenSSH")
+                    .join("ssh.exe")
+            })
+            .filter(|p| p.is_file());
+        candidate
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| r"C:\Windows\System32\OpenSSH\ssh.exe".into())
+    };
+    #[cfg(windows)]
+    let ssh_bin = ssh_bin_owned.as_str();
     #[cfg(not(windows))]
     let ssh_bin = "ssh";
 
@@ -561,13 +596,20 @@ fn spawn_ssh_tunnel(node: &NodeConfig) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Command::new(ssh_bin)
+        let mut child = Command::new(ssh_bin)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("F-SSH: spawn tunnel failed: {e}"))?;
+        // Reap early-exiting SSH tunnels in a background thread so long-lived `pcompute wait`
+        // sessions never accumulate zombies while still letting healthy tunnels outlive CLI exit.
+        let _ = std::thread::Builder::new()
+            .name("ssh-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
         Ok(())
     }
 }

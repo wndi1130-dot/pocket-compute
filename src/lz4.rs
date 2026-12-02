@@ -167,6 +167,9 @@ fn emit_literals(out: &mut Vec<u8>, lit: &[u8]) {
     out.extend_from_slice(lit);
 }
 
+/// Hard safety cap on a single LZ4 block output (prevents pre-allocation panics on untrusted expected_len).
+const MAX_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
+
 /// Decompress a standard LZ4 block with strict expected_len enforcement.
 pub fn decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if expected_len == 0 {
@@ -175,7 +178,14 @@ pub fn decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
         }
         return Err("F-PAYLOAD-INTEGRITY: non-empty LZ4 stream for 0-byte block".into());
     }
-    let mut out = Vec::with_capacity(expected_len);
+    if expected_len > MAX_DECOMPRESS_BYTES {
+        return Err(format!(
+            "F-PAYLOAD-INTEGRITY: LZ4 expected_len {expected_len} exceeds cap {MAX_DECOMPRESS_BYTES}"
+        ));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_len)
+        .map_err(|e| format!("F-PAYLOAD-INTEGRITY: LZ4 output allocation failed: {e}"))?;
     let mut ip = 0usize;
     let n = src.len();
 
@@ -199,10 +209,10 @@ pub fn decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
                 }
             }
         }
-        if ip + lit_len > n {
+        if lit_len > n - ip {
             return Err("F-PAYLOAD-INTEGRITY: truncated LZ4 literals".into());
         }
-        if out.len() + lit_len > expected_len {
+        if lit_len > expected_len - out.len() {
             return Err("F-PAYLOAD-INTEGRITY: LZ4 literal exceeds expected_len".into());
         }
         out.extend_from_slice(&src[ip..ip + lit_len]);
@@ -211,7 +221,7 @@ pub fn decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
         if ip == n {
             break;
         }
-        if ip + 2 > n {
+        if n - ip < 2 {
             return Err("F-PAYLOAD-INTEGRITY: truncated LZ4 match offset".into());
         }
         let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
@@ -236,7 +246,7 @@ pub fn decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
                 }
             }
         }
-        if out.len() + match_len > expected_len {
+        if match_len > expected_len - out.len() {
             return Err("F-PAYLOAD-INTEGRITY: LZ4 match exceeds expected_len".into());
         }
 
@@ -311,9 +321,10 @@ mod tests {
         assert!(decompress_block(&[0x10, b'a', 0x00, 0x00], 10).is_err());
         // offset > out.len()
         assert!(decompress_block(&[0x10, b'a', 0x05, 0x00], 10).is_err());
-        // expected len mismatch
+        // expected len mismatch & huge expected_len must fail without panicking (COS R2)
         let c = compress_block(b"hello world hello world hello world");
         assert!(decompress_block(&c, 5).is_err());
         assert!(decompress_block(&c, 100).is_err());
+        assert!(decompress_block(&[], usize::MAX).is_err());
     }
 }

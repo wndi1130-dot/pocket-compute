@@ -18,7 +18,7 @@ use std::ffi::{c_char, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
@@ -34,11 +34,15 @@ pub const IDLE_PRIORITY_CLASS: u32 = 19; // nice +19
 pub const NORMAL_PRIORITY_CLASS: u32 = 0; // nice 0
 
 // Exact Linux/Android constants verified directly against Android NDK 28 sysroot headers
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("pocket-compute unix backend requires a 64-bit target (StatVfs ABI)");
+
 const AT_FDCWD: i32 = -100;
 const O_RDONLY: i32 = 0;
 const O_WRONLY: i32 = 1;
 const O_CREAT: i32 = 0o100;
 const O_EXCL: i32 = 0o200;
+const O_NONBLOCK: i32 = 0o4000;
 const O_CLOEXEC: i32 = 0o2000000;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -442,7 +446,7 @@ pub fn ensure_no_reparse_in_tree(root: &Path, rel: &str) -> Result<(), String> {
         let seg_c = CString::new(seg.as_bytes())
             .map_err(|_| "F-PATH: invalid NUL in segment".to_string())?;
         let flags = if is_last {
-            O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+            O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
         } else {
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         };
@@ -458,6 +462,29 @@ pub fn ensure_no_reparse_in_tree(root: &Path, rel: &str) -> Result<(), String> {
                 "F-PATH: symlink/traversal blocked at '{}' ({err})",
                 seg.to_string_lossy()
             ));
+        }
+        if is_last {
+            // Reject special files (FIFO/socket/device) without blocking (COS F8).
+            let leaf = unsafe { File::from_raw_fd(next_fd) };
+            let meta = leaf.metadata().map_err(|e| {
+                format!(
+                    "F-PATH: fstat failed at '{}' ({e})",
+                    seg.to_string_lossy()
+                )
+            })?;
+            let ft = meta.file_type();
+            if ft.is_symlink()
+                || ft.is_fifo()
+                || ft.is_socket()
+                || ft.is_block_device()
+                || ft.is_char_device()
+            {
+                return Err(format!(
+                    "F-PATH: special/symlink file blocked at '{}'",
+                    seg.to_string_lossy()
+                ));
+            }
+            return Ok(());
         }
         cur = OwnedFd(next_fd);
     }
@@ -476,25 +503,45 @@ pub fn atomic_replace_batch(src_tmp: &Path, dst: &Path) -> Result<(), String> {
     fs::rename(src_tmp, dst).map_err(|e| format!("rename tmp -> dst: {e}"))
 }
 
-/// Syncs each unique parent directory once after a batch of `atomic_replace_batch` renames.
-pub fn sync_dirs(dirs: &[PathBuf]) {
-    for dir in dirs {
-        if let Ok(dir_c) = CString::new(dir.as_os_str().as_bytes()) {
-            let dfd = unsafe {
-                openat(
-                    AT_FDCWD,
-                    dir_c.as_ptr(),
-                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-                )
-            };
-            if dfd >= 0 {
-                let _guard = OwnedFd(dfd);
-                unsafe {
-                    let _ = fsync(dfd);
-                }
-            }
-        }
+fn sync_one_dir(dir: &Path) -> Result<(), String> {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir_c = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| format!("F-IO: invalid NUL in dir path {}", target.display()))?;
+    let dfd = unsafe {
+        openat(
+            AT_FDCWD,
+            dir_c.as_ptr(),
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+        )
+    };
+    if dfd < 0 {
+        return Err(format!(
+            "F-IO: open dir {} for fsync failed: {}",
+            target.display(),
+            io::Error::last_os_error()
+        ));
     }
+    let _guard = OwnedFd(dfd);
+    if unsafe { fsync(dfd) } != 0 {
+        return Err(format!(
+            "F-IO: fsync dir {} failed: {}",
+            target.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Syncs each unique parent directory once after a batch of `atomic_replace_batch` renames.
+pub fn sync_dirs(dirs: &[PathBuf]) -> Result<(), String> {
+    for dir in dirs {
+        sync_one_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// P0-06: Crash-safe durability: fsync(src_tmp) -> rename(src_tmp, dst) -> fsync(parent_dir).
@@ -511,21 +558,7 @@ pub fn atomic_replace(src_tmp: &Path, dst: &Path) -> Result<(), String> {
     }
     fs::rename(src_tmp, dst).map_err(|e| format!("rename tmp -> dst: {e}"))?;
     if let Some(parent) = dst.parent() {
-        if let Ok(dir_c) = CString::new(parent.as_os_str().as_bytes()) {
-            let dfd = unsafe {
-                openat(
-                    AT_FDCWD,
-                    dir_c.as_ptr(),
-                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-                )
-            };
-            if dfd >= 0 {
-                let _guard = OwnedFd(dfd);
-                unsafe {
-                    let _ = fsync(dfd);
-                }
-            }
-        }
+        sync_one_dir(parent)?;
     }
     Ok(())
 }
@@ -571,7 +604,11 @@ pub fn write_secret_file_atomic(dst: &Path, secret: &str) -> Result<(), String> 
         return Err(format!("write secret tmp: {e}"));
     }
     drop(f);
-    atomic_replace(&tmp, dst)
+    if let Err(e) = atomic_replace(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn random_hex(n_bytes: usize) -> Result<String, String> {
@@ -628,10 +665,10 @@ struct ProcInfo {
     starttime: u64,
 }
 
-fn read_proc_stat(pid: i32) -> Option<ProcInfo> {
-    let txt = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rparen = txt.rfind(')')?;
-    let after = txt.get(rparen + 2..)?;
+fn parse_proc_stat_bytes(pid: i32, raw: &[u8]) -> Option<ProcInfo> {
+    // Parse raw bytes so non-UTF-8 process `comm` names never drop a live descendant (COS F5).
+    let rparen = raw.iter().rposition(|&b| b == b')')?;
+    let after = std::str::from_utf8(raw.get(rparen + 2..)?).ok()?;
     let fields: Vec<&str> = after.split_whitespace().collect();
     if fields.len() < 20 {
         return None;
@@ -646,6 +683,11 @@ fn read_proc_stat(pid: i32) -> Option<ProcInfo> {
     })
 }
 
+fn read_proc_stat(pid: i32) -> Option<ProcInfo> {
+    let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_bytes(pid, &raw)
+}
+
 fn proc_has_token(pid: i32, token_kv: &str) -> bool {
     let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) else {
         return false;
@@ -654,11 +696,9 @@ fn proc_has_token(pid: i32, token_kv: &str) -> bool {
     bytes.split(|&b| b == 0).any(|entry| entry == needle)
 }
 
-fn scan_my_procs() -> HashMap<i32, ProcInfo> {
+fn scan_my_procs() -> Result<HashMap<i32, ProcInfo>, String> {
     let mut map = HashMap::new();
-    let Ok(rd) = fs::read_dir("/proc") else {
-        return map;
-    };
+    let rd = fs::read_dir("/proc").map_err(|e| format!("F-PROC: read_dir /proc failed: {e}"))?;
     for ent in rd.flatten() {
         let name = ent.file_name();
         let Ok(pid) = name.to_string_lossy().parse::<i32>() else {
@@ -673,7 +713,68 @@ fn scan_my_procs() -> HashMap<i32, ProcInfo> {
             }
         }
     }
-    map
+    Ok(map)
+}
+
+fn collect_job_targets(
+    procs: &HashMap<i32, ProcInfo>,
+    my_pid: i32,
+    pgid: i32,
+    root_st: u64,
+    tok_kv: &str,
+) -> (bool, Vec<(i32, u64)>) {
+    // Only trust `pgid`/`sid` group membership when either the verified root process
+    // `(pid == pgid, starttime == root_st)` is still alive OR a live process in that
+    // group/session carries our unique `PC_JOB_TOKEN` (prevents killing reused PGIDs, COS F4).
+    let root_alive = procs.get(&pgid).is_some_and(|info| {
+        info.pid != my_pid && (root_st == 0 || info.starttime == root_st)
+    });
+    let mut token_pids: HashSet<i32> = HashSet::new();
+    let mut group_has_token = false;
+    if !tok_kv.is_empty() {
+        for info in procs.values() {
+            if info.pid != my_pid
+                && info.starttime >= root_st
+                && proc_has_token(info.pid, tok_kv)
+            {
+                token_pids.insert(info.pid);
+                if info.pgid == pgid || info.sid == pgid {
+                    group_has_token = true;
+                }
+            }
+        }
+    }
+    let pgid_owned = root_alive || group_has_token;
+
+    let mut targets: Vec<(i32, u64)> = Vec::new();
+    let mut seen: HashSet<i32> = HashSet::new();
+    for info in procs.values() {
+        if info.pid == my_pid {
+            continue;
+        }
+        let root_match = info.pid == pgid && (root_st == 0 || info.starttime == root_st);
+        let grp_match =
+            pgid_owned && (info.pgid == pgid || info.sid == pgid) && info.starttime >= root_st;
+        let tok_match = token_pids.contains(&info.pid);
+        if (root_match || grp_match || tok_match) && seen.insert(info.pid) {
+            targets.push((info.pid, info.starttime));
+        }
+    }
+    let mut idx = 0;
+    while idx < targets.len() {
+        let parent = targets[idx].0;
+        idx += 1;
+        for info in procs.values() {
+            if info.pid != my_pid
+                && info.ppid == parent
+                && info.starttime >= root_st
+                && seen.insert(info.pid)
+            {
+                targets.push((info.pid, info.starttime));
+            }
+        }
+    }
+    (pgid_owned, targets)
 }
 
 pub struct KillOnCloseJob {
@@ -705,8 +806,8 @@ impl KillOnCloseJob {
         self.pgid.store(cpid, Ordering::SeqCst);
     }
 
-    /// Terminates process group + verified `(pid, starttime)` descendants across multiple rounds.
-    /// Returns `true` iff zero non-zombie matched descendants remain (P0-03, INV-09).
+    /// Terminates verified `(pid, starttime)` descendants across multiple rounds.
+    /// Returns `true` iff `/proc` scan succeeds AND zero non-zombie matched descendants remain (P0-03, INV-09).
     pub fn terminate(&self, _exit_code: u32) -> bool {
         self.terminated.store(true, Ordering::SeqCst);
         let pgid = self.pgid.load(Ordering::SeqCst);
@@ -721,48 +822,35 @@ impl KillOnCloseJob {
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        for round in 0..10 {
-            unsafe {
-                let _ = kill(-pgid, SIGSTOP);
-            }
-            let procs = scan_my_procs();
-            let mut targets: Vec<(i32, u64)> = Vec::new();
-            let mut seen: HashSet<i32> = HashSet::new();
-
-            for info in procs.values() {
-                if info.pid == my_pid {
-                    continue;
-                }
-                let root_match = info.pid == pgid && (root_st == 0 || info.starttime == root_st);
-                let grp_match =
-                    (info.pgid == pgid || info.sid == pgid) && info.starttime >= root_st;
-                let tok_match = !tok_kv.is_empty()
-                    && info.starttime >= root_st
-                    && proc_has_token(info.pid, &tok_kv);
-                if (root_match || grp_match || tok_match) && seen.insert(info.pid) {
-                    targets.push((info.pid, info.starttime));
-                }
-            }
-            let mut idx = 0;
-            while idx < targets.len() {
-                let parent = targets[idx].0;
-                idx += 1;
-                for info in procs.values() {
-                    if info.pid != my_pid
-                        && info.ppid == parent
-                        && info.starttime >= root_st
-                        && seen.insert(info.pid)
-                    {
-                        targets.push((info.pid, info.starttime));
-                    }
-                }
-            }
+        // Up to 10 kill rounds plus a final post-round-9 verification scan (COS F4/F5/F9).
+        for round in 0..=10 {
+            let Ok(procs) = scan_my_procs() else {
+                // Fail-closed: if `/proc` cannot be scanned, never claim cleanup succeeded (COS F5).
+                return false;
+            };
+            let (pgid_owned, targets) =
+                collect_job_targets(&procs, my_pid, pgid, root_st, &tok_kv);
 
             if targets.is_empty() {
                 return true;
             }
-            unsafe {
-                let _ = kill(-pgid, SIGKILL);
+            if round == 10 {
+                return false;
+            }
+            if pgid_owned {
+                unsafe {
+                    let _ = kill(-pgid, SIGSTOP);
+                }
+            } else {
+                for (pid, st) in &targets {
+                    if let Some(cur) = read_proc_stat(*pid) {
+                        if cur.starttime == *st {
+                            unsafe {
+                                let _ = kill(*pid, SIGSTOP);
+                            }
+                        }
+                    }
+                }
             }
             for (pid, st) in &targets {
                 if let Some(cur) = read_proc_stat(*pid) {
@@ -773,9 +861,12 @@ impl KillOnCloseJob {
                     }
                 }
             }
-            if round < 9 {
-                thread::sleep(Duration::from_millis(50));
+            if pgid_owned {
+                unsafe {
+                    let _ = kill(-pgid, SIGKILL);
+                }
             }
+            thread::sleep(Duration::from_millis(50));
         }
         false
     }
@@ -998,5 +1089,64 @@ mod tests {
             clean,
             "all descendants including subshell grandchildren must terminate"
         );
+    }
+
+    #[test]
+    fn openat_tree_rejects_fifo_without_blocking() {
+        extern "C" {
+            fn mkfifo(path: *const c_char, mode: u32) -> i32;
+        }
+        let base = std::env::temp_dir().join(format!("pcompute_fifo_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let fifo = base.join("hang.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let t0 = Instant::now();
+        let res = ensure_no_reparse_in_tree(&base, "hang.fifo");
+        assert!(res.is_err(), "FIFO leaf must be rejected");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "FIFO check must not block"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reused_pgid_without_root_or_token_is_not_targeted() {
+        let mut procs = HashMap::new();
+        // Simulated unrelated process that reused PGID 5000 with a newer starttime
+        procs.insert(
+            5000,
+            ProcInfo {
+                pid: 5000,
+                state: 'S',
+                ppid: 1,
+                pgid: 5000,
+                sid: 5000,
+                starttime: 99999,
+            },
+        );
+        procs.insert(
+            5001,
+            ProcInfo {
+                pid: 5001,
+                state: 'S',
+                ppid: 5000,
+                pgid: 5000,
+                sid: 5000,
+                starttime: 100000,
+            },
+        );
+        let (owned, targets) =
+            collect_job_targets(&procs, 100, 5000, 12345, "PC_JOB_TOKEN=nonexistent_tok");
+        assert!(!owned);
+        assert!(targets.is_empty());
+
+        // Non-UTF-8 comm bytes must still parse cleanly
+        let raw = b"42 (bad\xffname) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77777 0 0\n";
+        let info = parse_proc_stat_bytes(42, raw).expect("parse non-utf8 comm");
+        assert_eq!(info.starttime, 77777);
+        assert_eq!(info.pgid, 42);
     }
 }

@@ -37,16 +37,36 @@ cat > "$HOME/.termux/boot/start-pcompute.sh" <<'EOF'
 export PREFIX=/data/data/com.termux/files/usr
 export HOME=/data/data/com.termux/files/home
 export PATH="$PREFIX/bin:$HOME/bin:$PATH"
-command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-sshd </dev/null >/dev/null 2>&1 || true
+mkdir -p "$HOME/pocket-compute"
+exec 9>"$HOME/pocket-compute/boot.lock"
+flock -n 9 || exit 0
+# Close flock FD 9 on every spawned child (`9>&-`) so long-lived daemons cannot hold
+# the supervisor lock if this wrapper exits unexpectedly.
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 9>&- || true
+sshd 9>&- </dev/null >/dev/null 2>&1 || true
 # Keep the Termux:Boot session alive so Android preserves Termux's Foreground Service
 # and foreground cpuset (big cores active), and auto-respawns on hot binary upgrades.
-while [ -x "$HOME/bin/pcompute" ]; do
-  "$HOME/bin/pcompute" daemon --port 19421 --root "$HOME/pocket-compute" \
-    --min-ram-mb 2048 --min-disk-mb 5120 --max-concurrent 1 \
-    --max-cpu-temp 82 --max-batt-temp 42 \
-    >"$HOME/pocket-compute/daemon.log" 2>&1
-  sleep 1
+# Always restart the daemon with `pkill -x pcompute` (never `pkill -f pcompute`, which
+# would also kill this wrapper script and drop Termux's Foreground Service).
+LOG="$HOME/pocket-compute/daemon.log"
+backoff=1
+while true; do
+  if [ -x "$HOME/bin/pcompute" ]; then
+    [ -s "$LOG" ] && mv -f "$LOG" "$LOG.prev"
+    start_ts=$(date +%s)
+    "$HOME/bin/pcompute" daemon --port 19421 --root "$HOME/pocket-compute" \
+      --min-ram-mb 2048 --min-disk-mb 5120 --max-concurrent 1 \
+      --max-cpu-temp 82 --max-batt-temp 42 \
+      9>&- >"$LOG" 2>&1
+    ran=$(( $(date +%s) - start_ts ))
+    if [ "$ran" -ge 5 ]; then
+      backoff=1
+    else
+      [ "$backoff" -lt 30 ] && backoff=$(( backoff * 2 ))
+      [ "$backoff" -gt 30 ] && backoff=30
+    fi
+  fi
+  sleep "$backoff"
 done
 EOF
 chmod 700 "$HOME/.termux/boot/start-pcompute.sh"

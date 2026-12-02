@@ -206,30 +206,35 @@ pub fn save_hash_cache_bounded(cache_path: &Path, man: &Manifest, writer_buf_byt
         }
     }
     let buf_cap = writer_buf_bytes.clamp(1024, 64 * 1024);
-    let tmp =
-        cache_path.with_extension(format!("tmp.{}", PART_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let write_res = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|f| {
-            let mut w = std::io::BufWriter::with_capacity(buf_cap, f);
-            w.write_all(b"{")?;
-            for (idx, (rel, e)) in man.iter().enumerate() {
-                if idx > 0 {
-                    w.write_all(b",")?;
-                }
-                write_json_escaped_str(&mut w, rel)?;
-                write!(w, ":{{\"s\":{},\"m\":\"{}\",\"h\":", e.size, e.mtime_ns)?;
-                write_json_escaped_str(&mut w, &e.sha256)?;
-                w.write_all(b"}")?;
+    let tmp = cache_path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        PART_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let Ok(f) = OpenOptions::new().write(true).create_new(true).open(&tmp) else {
+        // Never remove `tmp` if we did not create it (COS R2-P1).
+        return;
+    };
+    let write_res = (|| -> io::Result<()> {
+        let mut w = std::io::BufWriter::with_capacity(buf_cap, f);
+        w.write_all(b"{")?;
+        for (idx, (rel, e)) in man.iter().enumerate() {
+            if idx > 0 {
+                w.write_all(b",")?;
             }
+            write_json_escaped_str(&mut w, rel)?;
+            write!(w, ":{{\"s\":{},\"m\":\"{}\",\"h\":", e.size, e.mtime_ns)?;
+            write_json_escaped_str(&mut w, &e.sha256)?;
             w.write_all(b"}")?;
-            w.flush()
-        });
+        }
+        w.write_all(b"}")?;
+        w.flush()
+    })();
     if write_res.is_ok() {
         if cache_path_safe(cache_path) {
-            let _ = atomic_replace_batch(&tmp, cache_path);
+            if atomic_replace_batch(&tmp, cache_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         } else {
             let _ = fs::remove_file(&tmp);
         }
@@ -886,6 +891,7 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
     let mut wire_bytes = 9u64;
     let mut wire_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_rels: HashSet<String> = HashSet::with_capacity(file_count);
     let mut unpacked: Vec<(String, FileEntry)> = Vec::with_capacity(file_count);
 
     for _ in 0..file_count {
@@ -900,6 +906,16 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
             .map_err(|_| "F-PAYLOAD-INTEGRITY: non-UTF8 rel path".to_string())?;
         if !safe_rel_path(&rel) {
             return Err(format!("F-SCOPE: forbidden path in stream: {rel}"));
+        }
+        let dedup_key = if cfg!(windows) {
+            rel.replace('\\', "/").to_ascii_lowercase()
+        } else {
+            rel.replace('\\', "/")
+        };
+        if !seen_rels.insert(dedup_key) {
+            return Err(format!(
+                "F-PAYLOAD-INTEGRITY: duplicate path in stream: {rel}"
+            ));
         }
         let raw_size = read_u64_le(&mut r)?;
         if raw_size > MAX_SINGLE_FILE_BYTES {
@@ -1043,7 +1059,7 @@ pub fn unpack_stream<R: Read>(mut r: R, dest_root: &Path) -> Result<PackStats, S
 
     if !touched_dirs.is_empty() {
         let dirs_vec: Vec<PathBuf> = touched_dirs.into_iter().collect();
-        sync_dirs(&dirs_vec);
+        sync_dirs(&dirs_vec)?;
     }
 
     Ok(PackStats {
@@ -1106,6 +1122,7 @@ pub fn unpack_slice(data: &[u8], dest_root: &Path) -> Result<PackStats, String> 
 
     let mut items: Vec<IndexedFile<'_>> = Vec::with_capacity(file_count);
     let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_rels: HashSet<String> = HashSet::with_capacity(file_count);
     let mut total_raw = 0u64;
     let mut total_reserve = 0u64;
 
@@ -1122,6 +1139,16 @@ pub fn unpack_slice(data: &[u8], dest_root: &Path) -> Result<PackStats, String> 
             .to_string();
         if !safe_rel_path(&rel) {
             return Err(format!("F-SCOPE: forbidden path in stream: {rel}"));
+        }
+        let dedup_key = if cfg!(windows) {
+            rel.replace('\\', "/").to_ascii_lowercase()
+        } else {
+            rel.replace('\\', "/")
+        };
+        if !seen_rels.insert(dedup_key) {
+            return Err(format!(
+                "F-PAYLOAD-INTEGRITY: duplicate path in stream: {rel}"
+            ));
         }
         let b8 = take(&mut pos, 8, "raw_size")?;
         let raw_size = u64::from_le_bytes([b8[0], b8[1], b8[2], b8[3], b8[4], b8[5], b8[6], b8[7]]);
@@ -1314,7 +1341,7 @@ pub fn unpack_slice(data: &[u8], dest_root: &Path) -> Result<PackStats, String> 
 
     if !touched_dirs.is_empty() {
         let dirs_vec: Vec<PathBuf> = touched_dirs.into_iter().collect();
-        sync_dirs(&dirs_vec);
+        sync_dirs(&dirs_vec)?;
     }
 
     Ok(PackStats {
@@ -1770,5 +1797,33 @@ mod tests {
         assert!(skipped.is_empty());
         assert_eq!(used, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_rejects_duplicate_target_paths() {
+        let src = std::env::temp_dir().join(format!("pcompute_dup_src_{}", std::process::id()));
+        let dst = std::env::temp_dir().join(format!("pcompute_dup_dst_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), "hello").unwrap();
+        let man = scan_manifest_bounded(&src, &[], None, true, 64 * 1024).unwrap();
+        let (single, _) =
+            pack_files_to_vec(&src, &["a.txt".to_string()], &man, 1024 * 1024).unwrap();
+        // Build a synthetic 2-file stream containing `a.txt` twice
+        let mut dup = Vec::new();
+        dup.extend_from_slice(OCPK_MAGIC);
+        dup.extend_from_slice(&2u32.to_le_bytes());
+        dup.extend_from_slice(&single[9..]);
+        dup.extend_from_slice(&single[9..]);
+        assert!(unpack_slice(&dup, &dst)
+            .unwrap_err()
+            .contains("duplicate path"));
+        assert!(unpack_stream(Cursor::new(&dup), &dst)
+            .unwrap_err()
+            .contains("duplicate path"));
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 }

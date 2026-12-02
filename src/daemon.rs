@@ -1263,12 +1263,6 @@ fn handle_request_with_json_budget(
         if let Some(v) = min_disk_override {
             gate_cfg.min_disk_mb = v;
         }
-        let free_ram = ram_info().map(|r| r.free_mb);
-        let free_disk = free_disk_mb(&state.root.to_string_lossy()).map(|d| d.0);
-        let thermal = read_thermal();
-        let prev_latched = state.thermal_latched.load(Ordering::Acquire);
-        let (now_latched, _) = evaluate_thermal_gate(thermal, gate_cfg, prev_latched);
-        state.thermal_latched.store(now_latched, Ordering::Release);
 
         let ws_lock = state.ws_mutex(&workspace);
         let (run_seq, cancel_flag, workdir) = {
@@ -1294,17 +1288,6 @@ fn handle_request_with_json_budget(
                 }
                 p
             };
-            if let Err(e) = fs::create_dir_all(&wd) {
-                return json_err(500, &format!("F-IO: mkdir workdir: {e}"));
-            }
-            if let Err(e) = ensure_no_reparse_in_tree(&ws_base, &workspace) {
-                return json_err(400, &e);
-            }
-            if !subdir.is_empty() {
-                if let Err(e) = ensure_no_reparse_in_tree(&ws_root, &subdir) {
-                    return json_err(400, &e);
-                }
-            }
 
             let mut tbl = state.lock_table_mut();
             if state.is_deploy_pending() {
@@ -1339,6 +1322,14 @@ fn handle_request_with_json_budget(
                     };
                 }
             }
+            // Measure RAM/disk/thermal and update hysteresis latch inside the table lock
+            // to eliminate admission TOCTOU and thermal-latch lost updates (COS F11/F12).
+            let free_ram = ram_info().map(|r| r.free_mb);
+            let free_disk = free_disk_mb(&state.root.to_string_lossy()).map(|d| d.0);
+            let thermal = read_thermal();
+            let prev_latched = state.thermal_latched.load(Ordering::Acquire);
+            let (now_latched, _) = evaluate_thermal_gate(thermal, gate_cfg, prev_latched);
+            state.thermal_latched.store(now_latched, Ordering::Release);
             if let Err((code, msg)) = check_admission(
                 free_ram,
                 free_disk,
@@ -1349,6 +1340,18 @@ fn handle_request_with_json_budget(
                 gate_cfg,
             ) {
                 return json_err(code, &msg);
+            }
+            // Only mutate workspace directories after admission passes (COS F13).
+            if let Err(e) = fs::create_dir_all(&wd) {
+                return json_err(500, &format!("F-IO: mkdir workdir: {e}"));
+            }
+            if let Err(e) = ensure_no_reparse_in_tree(&ws_base, &workspace) {
+                return json_err(400, &e);
+            }
+            if !subdir.is_empty() {
+                if let Err(e) = ensure_no_reparse_in_tree(&ws_root, &subdir) {
+                    return json_err(400, &e);
+                }
             }
 
             let seq = tbl.next_run_seq;
