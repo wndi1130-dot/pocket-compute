@@ -467,10 +467,7 @@ pub fn ensure_no_reparse_in_tree(root: &Path, rel: &str) -> Result<(), String> {
             // Reject special files (FIFO/socket/device) without blocking (COS F8).
             let leaf = unsafe { File::from_raw_fd(next_fd) };
             let meta = leaf.metadata().map_err(|e| {
-                format!(
-                    "F-PATH: fstat failed at '{}' ({e})",
-                    seg.to_string_lossy()
-                )
+                format!("F-PATH: fstat failed at '{}' ({e})", seg.to_string_lossy())
             })?;
             let ft = meta.file_type();
             if ft.is_symlink()
@@ -726,17 +723,14 @@ fn collect_job_targets(
     // Only trust `pgid`/`sid` group membership when either the verified root process
     // `(pid == pgid, starttime == root_st)` is still alive OR a live process in that
     // group/session carries our unique `PC_JOB_TOKEN` (prevents killing reused PGIDs, COS F4).
-    let root_alive = procs.get(&pgid).is_some_and(|info| {
-        info.pid != my_pid && (root_st == 0 || info.starttime == root_st)
-    });
+    let root_alive = procs
+        .get(&pgid)
+        .is_some_and(|info| info.pid != my_pid && (root_st == 0 || info.starttime == root_st));
     let mut token_pids: HashSet<i32> = HashSet::new();
     let mut group_has_token = false;
     if !tok_kv.is_empty() {
         for info in procs.values() {
-            if info.pid != my_pid
-                && info.starttime >= root_st
-                && proc_has_token(info.pid, tok_kv)
-            {
+            if info.pid != my_pid && info.starttime >= root_st && proc_has_token(info.pid, tok_kv) {
                 token_pids.insert(info.pid);
                 if info.pgid == pgid || info.sid == pgid {
                     group_has_token = true;
@@ -828,8 +822,7 @@ impl KillOnCloseJob {
                 // Fail-closed: if `/proc` cannot be scanned, never claim cleanup succeeded (COS F5).
                 return false;
             };
-            let (pgid_owned, targets) =
-                collect_job_targets(&procs, my_pid, pgid, root_st, &tok_kv);
+            let (pgid_owned, targets) = collect_job_targets(&procs, my_pid, pgid, root_st, &tok_kv);
 
             if targets.is_empty() {
                 return true;
