@@ -474,7 +474,8 @@ const PIPE_DRAIN_MIN: Duration = Duration::from_secs(2);
 type PipeSink = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
 /// Reads a child pipe into a shared buffer as bytes arrive (not `read_to_end`), so what the
-/// child wrote stays available even when EOF never comes. The receiver reports EOF.
+/// child wrote stays available even when EOF never comes. An interrupted read is retried, as
+/// `read_to_end` does; any other error ends the pipe. The receiver reports the end.
 fn collect_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> (PipeSink, mpsc::Receiver<()>) {
     let sink = PipeSink::default();
     let (eof_tx, eof_rx) = mpsc::channel();
@@ -482,10 +483,16 @@ fn collect_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> (PipeSink, mpsc::R
         let buf = sink.clone();
         thread::spawn(move || {
             let mut chunk = [0u8; 4096];
-            while let Ok(n @ 1..) = p.read(&mut chunk) {
-                buf.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(&chunk[..n]);
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
             }
             let _ = eof_tx.send(());
         });
@@ -947,8 +954,9 @@ impl Default for SyncTuning {
             // oldlapd rescans the whole remote tree for every diff request, so smaller pieces
             // would multiply scans. What binds a piece is the daemons' 24 MiB JSON parse
             // budget, about 816 B per entry: short keys hit it at 30,836 entries while still
-            // under 3 MiB (measured, `measure_diff_parse_capacity`). 20,000 entries and 3 MiB
-            // leave over 25% of the budget free at every key length.
+            // under 3 MiB (measured, `measure_diff_parse_capacity`). At 20,000 entries and 3 MiB
+            // the charge stays under about 19.4 MB (816 B plus 2 B per key byte) whatever the
+            // mix of key lengths, over 20% below the budget with the default excludes.
             diff_max_entries: 20_000,
             diff_max_body_bytes: 3 * 1024 * 1024,
             // 1+2+4+8+15+15+15 s of backoff (plus up to ~20 s per reconnect) outlasts the 29 s
@@ -1003,9 +1011,12 @@ enum SyncFault {
     Fatal(String),
 }
 
-/// Pure: may this non-200 reply be retried after a reconnect? Only explicit back-pressure.
+/// Pure: may this non-200 reply be retried after a reconnect? Explicit back-pressure, and a
+/// daemon going away (usually to restart): mid-upload that same `F-SHUTTING-DOWN` 503 reads as
+/// a reset, which is retried, so a 503 read in full is retried too.
 fn reply_is_retryable(status: u16, body: &str) -> bool {
-    status == 429 || (status == 503 && body.contains("F-BUSY"))
+    status == 429
+        || (status == 503 && (body.contains("F-BUSY") || body.contains("F-SHUTTING-DOWN")))
 }
 
 /// Pure: errors from re-establishing the node that make further retries pointless.
@@ -1078,6 +1089,20 @@ fn diff_body(entries: &[(&String, &FileEntry)], excludes: &[String], force_hash:
         .with("excludes", J::Arr(excludes.iter().map(J::s).collect()))
         .with("force_hash", J::b(force_hash))
         .to_json()
+}
+
+/// Most JSON an exclude list may take, since every diff body repeats it in full.
+const MAX_EXCLUDES_JSON_BYTES: usize = 64 * 1024;
+
+/// Pure: `(json_len, cap)` when the exclude list is too long to repeat in every diff body. The
+/// cap is a quarter of the size at which bodies split, and 64 KiB at most: a list near the split
+/// size would make the planner split the tree into one-entry bodies that each repeat it (a
+/// 4.5 MB list over 20,000 files would be some 90 GB of bodies), so it is refused before any
+/// body is built.
+fn excludes_too_long(excludes: &[String], max_body_bytes: usize) -> Option<(usize, usize)> {
+    let len = J::Arr(excludes.iter().map(J::s).collect()).to_json().len();
+    let cap = (max_body_bytes / 4).min(MAX_EXCLUDES_JSON_BYTES);
+    (len > cap).then_some((len, cap))
 }
 
 /// Pure: serialized diff bodies covering `man` in order. Each holds at most `max_entries`
@@ -1156,6 +1181,12 @@ fn sync_round(
     first_diff_done: &mut bool,
 ) -> Result<(), SyncFault> {
     let diff_path = format!("/v1/ws/{}/diff", spec.ws);
+    if let Some((len, cap)) = excludes_too_long(spec.excludes, tuning.diff_max_body_bytes) {
+        return Err(SyncFault::Fatal(format!(
+            "F-INPUT: the exclude list for ws={} is {len} bytes as JSON, over the {cap} bytes every diff request may repeat (shorten the --exclude list)",
+            spec.ws
+        )));
+    }
     let bodies = plan_diff_bodies(
         man,
         spec.excludes,
@@ -1235,6 +1266,23 @@ fn sync_round(
     Ok(())
 }
 
+/// The error a sync ends with once it stops retrying: the last failure, how far it got, and
+/// that rerunning resumes.
+fn sync_gave_up(
+    last_err: &str,
+    ws: &str,
+    attempts: u32,
+    spent: Duration,
+    stats: &SyncStats,
+) -> String {
+    format!(
+        "{last_err} (sync ws={ws} gave up after {attempts} attempt(s) and {}s of retrying; node acknowledged {}/{} needed file(s); rerunning resumes from the diff)",
+        spent.as_secs(),
+        stats.files_sent.min(stats.needed_files),
+        stats.needed_files
+    )
+}
+
 /// Pushes `spec.local_dir` to the node behind `conn` in bounded diff/upload requests. On a
 /// transport drop (or explicit back-pressure) it swaps in a fresh connection from `reconnect`,
 /// re-diffs, and sends only what the node still lacks. It stops after `tuning.max_attempts`
@@ -1294,21 +1342,22 @@ pub fn sync_push_conn(
             // A try may start only inside the window, so one whose backoff would end at or past
             // it is never started (rather than slept toward and begun late).
             if attempt >= max_attempts || spent.saturating_add(wait) >= tuning.retry_window {
-                return Err(format!(
-                    "{last_err} (sync ws={} gave up after {attempt} attempt(s) and {}s of retrying; node acknowledged {}/{} needed file(s); rerunning resumes from the diff)",
-                    spec.ws,
-                    spent.as_secs(),
-                    stats.files_sent.min(stats.needed_files),
-                    stats.needed_files
-                ));
+                return Err(sync_gave_up(&last_err, spec.ws, attempt, spent, &stats));
             }
-            attempt += 1;
             eprintln!(
-                "[pcompute] sync ws={}: {last_err}; reconnecting in {}ms (attempt {attempt}/{max_attempts})",
+                "[pcompute] sync ws={}: {last_err}; reconnecting in {}ms (attempt {}/{max_attempts})",
                 spec.ws,
-                wait.as_millis()
+                wait.as_millis(),
+                attempt + 1
             );
             thread::sleep(wait);
+            // A sleep (or a slow stderr) can overrun the window, so it is checked again right
+            // before the reconnect.
+            let spent = since.elapsed();
+            if spent >= tuning.retry_window {
+                return Err(sync_gave_up(&last_err, spec.ws, attempt, spent, &stats));
+            }
+            attempt += 1;
             match reconnect() {
                 Ok(fresh) => {
                     *conn = fresh;
@@ -2480,16 +2529,19 @@ mod tests {
     fn sync_stops_when_a_reconnect_finds_the_node_awaiting_a_deploy_commit() {
         let daemon = TestDaemon::start("sync_deploy_pending");
         let fx = Fixture::new("deploy_pending");
-        // One 40 MiB incompressible file travels alone as a 40 MiB POST, far more than loopback
-        // socket buffers absorb, so the early 503 + close lands while the client still writes
-        // (an 8 MiB batch fit the buffers here and the 503 was simply read).
-        write_tree(&fx.src, 4, 1, 40 * 1024 * 1024, 21);
+        write_tree(&fx.src, 6, 1, 64 * 1024, 21);
+        // The proxy severs the first upload as soon as its body starts (the reset a large batch
+        // meets; loopback buffers swallow a small one, whose 503 is then simply read), and the
+        // node goes into deploy-pending while the link is down, as a deploy restart would. So
+        // the reconnect path always runs. Going pending before the upload would race: the node
+        // answers the upload's head with 503 at once, and that can beat the proxy's cut.
+        let proxy = FaultProxy::start(daemon.addr, Cut::EveryUpload);
+        let mut conn = proxy.connect(&daemon.token());
         let node = fx.node_for(&daemon, "tdaemon");
-        let (mut conn, _) = connect_node(&node).unwrap();
-        daemon.set_deploy_pending(true);
         let calls = std::cell::Cell::new(0u32);
         let mut reconnect = || {
             calls.set(calls.get() + 1);
+            daemon.set_deploy_pending(true);
             reconnect_node_for_sync(&node).map(|(c, _)| c)
         };
         let tuning = SyncTuning {
@@ -2505,15 +2557,15 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(err.contains("F-DEPLOY-PENDING"), "{err}");
-        assert!(
-            calls.get() <= 1,
-            "kept retrying a node that refuses uploads: {err}"
-        );
+        // The reconnect itself ends the sync. Without its health check it would succeed, and
+        // the next upload would end the sync with the daemon's 503 as an upload error instead.
+        assert!(err.starts_with("F-DEPLOY-PENDING:"), "{err}");
+        assert_eq!(calls.get(), 1, "{err}");
+        assert_eq!(proxy.cuts(), 1);
     }
 
-    /// Every diff body repeats the exclude list, so a huge list can push a body past the
-    /// daemons' 4 MiB control cap; that must fail here, before anything is sent.
+    /// Every diff body repeats the exclude list, so a huge one would push bodies past the
+    /// daemons' 4 MiB control cap: the sync must refuse it here, before anything is sent.
     #[test]
     fn diff_requests_over_the_control_cap_fail_before_anything_is_sent() {
         let daemon = TestDaemon::start("sync_huge_excludes");
@@ -2539,6 +2591,32 @@ mod tests {
             proxy.post_lengths("/diff").is_empty(),
             "an oversized diff was sent"
         );
+    }
+
+    /// A list near the split size would make the planner build one-entry bodies that each
+    /// repeat it, so it is refused before planning: past a quarter of the split size, and past
+    /// 64 KiB at most. The default list is far below that.
+    #[test]
+    fn exclude_lists_too_long_to_repeat_are_refused_before_planning() {
+        let split = SyncTuning::default().diff_max_body_bytes;
+        let defaults: Vec<String> = DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect();
+        assert_eq!(excludes_too_long(&defaults, split), None);
+
+        let huge: Vec<String> = (0..4500)
+            .map(|i| format!("{i:04}{}", "x".repeat(996)))
+            .collect();
+        let (len, cap) = excludes_too_long(&huge, split).unwrap();
+        assert!(
+            len > 4_500_000 && cap == MAX_EXCLUDES_JSON_BYTES,
+            "{len} {cap}"
+        );
+
+        // About 10 KB: fine under the default split size, too long for 32 KiB bodies (8 KiB).
+        let medium: Vec<String> = (0..20)
+            .map(|i| format!("{i:02}{}", "y".repeat(498)))
+            .collect();
+        assert_eq!(excludes_too_long(&medium, split), None);
+        assert!(excludes_too_long(&medium, 32 * 1024).is_some());
     }
 
     #[test]
@@ -3014,14 +3092,20 @@ mod tests {
         // A child past its deadline is killed: it never reaches its next step.
         let dir = scratch_dir("child_kill");
         let marker = dir.join("not_killed.txt");
-        assert!(!marker.display().to_string().contains(' '));
+        // Quoted, so a temp dir with spaces works; only a quote character in it would not.
         #[cfg(windows)]
-        let slow = format!(
-            "ping -n 3 127.0.0.1 >NUL & echo done > {}",
-            marker.display()
-        );
+        let slow = {
+            assert!(!marker.display().to_string().contains('"'));
+            format!(
+                "ping -n 3 127.0.0.1 >NUL & echo done > \"{}\"",
+                marker.display()
+            )
+        };
         #[cfg(not(windows))]
-        let slow = format!("sleep 2; echo done > {}", marker.display());
+        let slow = {
+            assert!(!marker.display().to_string().contains('\''));
+            format!("sleep 2; echo done > '{}'", marker.display())
+        };
         let t0 = Instant::now();
         let err = output_with_deadline(&mut shell(&slow), Duration::from_millis(300)).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -3038,6 +3122,10 @@ mod tests {
             r#"{"error":"F-BUSY: server in-flight memory budget saturated"}"#
         ));
         assert!(reply_is_retryable(429, ""));
+        assert!(reply_is_retryable(
+            503,
+            r#"{"ok":false,"error":"F-SHUTTING-DOWN: daemon is shutting down"}"#
+        ));
         assert!(!reply_is_retryable(
             503,
             "F-DEPLOY-PENDING: daemon awaiting deploy commit"
