@@ -15,8 +15,8 @@
 use crate::json::{parse_json, J};
 use crate::proto::{
     manifest_to_json, merge_hash_cache_entries, pack_files_to_vec, scan_manifest,
-    send_http_request, unpack_slice, DEFAULT_EXCLUDES, DEFAULT_SCAN_MEM_BUDGET_BYTES,
-    MAX_UPLOAD_BODY_BYTES,
+    send_http_request, unpack_slice, FileEntry, Manifest, DEFAULT_EXCLUDES,
+    DEFAULT_SCAN_MEM_BUDGET_BYTES, MAX_CONTROL_BODY_BYTES, MAX_UPLOAD_BODY_BYTES,
 };
 use crate::sha256::hex_of;
 use crate::vsm::{
@@ -27,11 +27,17 @@ use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLIENT_IDLE_RECONNECT_SECS: u64 = 10;
+/// Hard limit for one `adb.exe` call. `connect_node` runs these, and the sync retry loop calls
+/// `connect_node` to reconnect, so a wedged adb must not be able to hang either.
+const ADB_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a sync waits for another local `pcompute` that is syncing the same (node, ws).
+const SYNC_LOCK_WAIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
 pub struct LegacyProfile {
@@ -210,7 +216,7 @@ pub struct ClientConn {
 }
 
 impl ClientConn {
-    fn connect_raw(
+    pub(crate) fn connect_raw(
         host: &str,
         port: u16,
         token: String,
@@ -261,6 +267,7 @@ impl ClientConn {
         body: &[u8],
         read_timeout: Duration,
     ) -> Result<(u16, Vec<u8>), String> {
+        let t0 = Instant::now();
         if self.poisoned
             || self.last_used.elapsed() >= Duration::from_secs(CLIENT_IDLE_RECONNECT_SECS)
         {
@@ -300,7 +307,7 @@ impl ClientConn {
                         content_type,
                         body,
                     )
-                    .map_err(|e2| format!("F-NET: HTTP retry failed: {e2}"))?;
+                    .map_err(|e2| format!("F-NET: HTTP GET {path} retry failed: {e2}"))?;
                     let wants_close = resp
                         .headers
                         .get("connection")
@@ -309,7 +316,11 @@ impl ClientConn {
                     self.last_used = Instant::now();
                     Ok((resp.status, resp.body))
                 } else {
-                    Err(format!("F-NET: HTTP {method} failed: {e}"))
+                    Err(format!(
+                        "F-NET: HTTP {method} {path} failed after {}ms (body={}B): {e}",
+                        t0.elapsed().as_millis(),
+                        body.len()
+                    ))
                 }
             }
         }
@@ -454,14 +465,98 @@ fn ensure_adb_forward_fast(
     }
 }
 
-fn adb_device_online(adb: &str, serial: &str) -> bool {
-    Command::new(adb)
-        .args(["-s", serial, "get-state"])
+/// After a child exits, its pipes are read until EOF or the call's deadline, but for at least
+/// this long. Its own writes are already in the pipes by then, so EOF comes at once unless a
+/// descendant inherited a pipe; the floor keeps a child that exits just before its deadline
+/// from losing output to reader threads that a loaded machine schedules late.
+const PIPE_DRAIN_MIN: Duration = Duration::from_secs(2);
+
+type PipeSink = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// Reads a child pipe into a shared buffer as bytes arrive (not `read_to_end`), so what the
+/// child wrote stays available even when EOF never comes. The receiver reports EOF.
+fn collect_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> (PipeSink, mpsc::Receiver<()>) {
+    let sink = PipeSink::default();
+    let (eof_tx, eof_rx) = mpsc::channel();
+    if let Some(mut p) = pipe {
+        let buf = sink.clone();
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = p.read(&mut chunk) {
+                buf.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n]);
+            }
+            let _ = eof_tx.send(());
+        });
+    }
+    (sink, eof_rx)
+}
+
+/// Kills a child that outlived its deadline and gives it 2 s to be reaped. One that cannot be
+/// reaped by then is left behind (its handle closes on drop) rather than waited on forever.
+fn kill_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        match child.try_wait() {
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(Some(_)) | Err(_) => return,
+        }
+    }
+}
+
+/// `Command::output()` with a deadline: the child is killed once `timeout` passes. Once it has
+/// exited, its pipes are read until EOF, which comes at once unless a descendant inherited one
+/// (an adb client that forks its server can hand its pipes to a process that outlives it).
+/// Then whatever arrived by the deadline, and at least `PIPE_DRAIN_MIN` after the exit, is
+/// returned, and that pipe's reader thread lingers until EOF. A short fixed grace is not used:
+/// it dropped the output of children that had exited normally whenever the reader threads
+/// were scheduled late.
+fn output_with_deadline(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "device")
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    let (out_buf, out_eof) = collect_pipe(child.stdout.take());
+    let (err_buf, err_eof) = collect_pipe(child.stderr.take());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                kill_and_reap(&mut child);
+                return Err(format!(
+                    "timed out after {}ms (killed)",
+                    timeout.as_millis()
+                ));
+            }
+            Err(e) => {
+                kill_and_reap(&mut child);
+                return Err(format!("wait failed: {e}"));
+            }
+        }
+    };
+    let drained_by = deadline.max(Instant::now() + PIPE_DRAIN_MIN);
+    let _ = out_eof.recv_timeout(drained_by.saturating_duration_since(Instant::now()));
+    let _ = err_eof.recv_timeout(drained_by.saturating_duration_since(Instant::now()));
+    let take = |b: &PipeSink| std::mem::take(&mut *b.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok(Output {
+        status,
+        stdout: take(&out_buf),
+        stderr: take(&err_buf),
+    })
+}
+
+fn adb_device_online(adb: &str, serial: &str) -> bool {
+    output_with_deadline(
+        Command::new(adb).args(["-s", serial, "get-state"]),
+        ADB_CMD_TIMEOUT,
+    )
+    .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "device")
 }
 
 fn ensure_adb_forward(
@@ -473,11 +568,10 @@ fn ensure_adb_forward(
     // Check existing forward list first so we never clobber another app's port (P1)
     let want_local = format!("tcp:{local_port}");
     let want_remote = format!("tcp:{remote_port}");
-    if let Ok(out) = Command::new(adb)
-        .args(["-s", serial, "forward", "--list"])
-        .stdin(Stdio::null())
-        .output()
-    {
+    if let Ok(out) = output_with_deadline(
+        Command::new(adb).args(["-s", serial, "forward", "--list"]),
+        ADB_CMD_TIMEOUT,
+    ) {
         let txt = String::from_utf8_lossy(&out.stdout);
         for line in txt.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -493,18 +587,18 @@ fn ensure_adb_forward(
             }
         }
     }
-    let out = Command::new(adb)
-        .args([
+    let out = output_with_deadline(
+        Command::new(adb).args([
             "-s",
             serial,
             "forward",
             "--no-rebind",
             &want_local,
             &want_remote,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("F-ADB: forward spawn failed: {e}"))?;
+        ]),
+        ADB_CMD_TIMEOUT,
+    )
+    .map_err(|e| format!("F-ADB: forward {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "F-ADB: forward failed: {}",
@@ -816,17 +910,354 @@ fn local_hash_cache_path(local_dir: &Path) -> PathBuf {
         .join(format!("ws_{}.json", &key[..16]))
 }
 
-pub fn sync_push_conn(
-    conn: &mut ClientConn,
-    target_os: &str,
-    ws: &str,
-    local_dir: &Path,
+/// Bounds that keep every upload request short and small, so one tunnel hiccup costs at most
+/// one bounded batch instead of the whole delta. Defaults come from the 2026-12-03 oldlap
+/// incident: a single 30 MB upload POST over the SSH tunnel died with os error 10054 when the
+/// main PC <-> oldlap link stalled for 13-29 s, and nothing resumed it.
+#[derive(Debug, Clone)]
+pub struct SyncTuning {
+    /// Max raw (pre-LZ4) bytes per upload POST. A single larger file still travels alone and,
+    /// after a drop, is resent whole: OCPK1 has no partial-file resume.
+    pub batch_max_raw_bytes: u64,
+    /// Max files per upload POST.
+    pub batch_max_files: usize,
+    /// Max manifest entries per diff POST.
+    pub diff_max_entries: usize,
+    /// Max serialized diff body. Both daemons answer control bodies over 4 MiB
+    /// (`MAX_CONTROL_BODY_BYTES`) with 413 and close the socket mid-body, which the client
+    /// sees as a bare connection reset.
+    pub diff_max_body_bytes: usize,
+    /// Total tries of the diff -> upload round, failed reconnects included (1 = never retry).
+    pub max_attempts: u32,
+    /// No new try starts once this much time has passed since the first failure (or would have
+    /// passed by the end of the next backoff). A try already running is not cut short: each of
+    /// its I/O calls is bounded by the socket timeouts, but a link that keeps trickling bytes
+    /// can stretch it, so this is not an absolute deadline.
+    pub retry_window: Duration,
+    /// Wait before retry n (1-based); the last value repeats.
+    pub backoff: Vec<Duration>,
+}
+
+impl Default for SyncTuning {
+    fn default() -> Self {
+        Self {
+            batch_max_raw_bytes: 8 * 1024 * 1024,
+            batch_max_files: 1000,
+            // One diff for ordinary trees (12k Unity paths is one body), as before batching:
+            // oldlapd rescans the whole remote tree for every diff request, so smaller pieces
+            // would multiply scans. What binds a piece is the daemons' 24 MiB JSON parse
+            // budget, about 816 B per entry: short keys hit it at 30,836 entries while still
+            // under 3 MiB (measured, `measure_diff_parse_capacity`). 20,000 entries and 3 MiB
+            // leave over 25% of the budget free at every key length.
+            diff_max_entries: 20_000,
+            diff_max_body_bytes: 3 * 1024 * 1024,
+            // 1+2+4+8+15+15+15 s of backoff (plus up to ~20 s per reconnect) outlasts the 29 s
+            // outage observed on 2026-12-03 with room to spare.
+            max_attempts: 8,
+            retry_window: Duration::from_secs(10 * 60),
+            backoff: [1u64, 2, 4, 8, 15]
+                .iter()
+                .map(|s| Duration::from_secs(*s))
+                .collect(),
+        }
+    }
+}
+
+/// What to push, and where on the node.
+pub struct SyncSpec<'a> {
+    /// Remote OS (`windows` turns on the case-collision guard).
+    pub target_os: &'a str,
+    pub ws: &'a str,
+    pub local_dir: &'a Path,
+    pub excludes: &'a [String],
+    pub force_hash: bool,
+    /// Local hash cache file; `None` uses the per-user cache under `~/.pocket-compute/cache`.
+    pub cache_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    /// Local files scanned.
+    pub total_files: usize,
+    /// Files the node lacked at the first successful diff (the delta).
+    pub needed_files: usize,
+    /// Files carried by upload POSTs the node acknowledged. Not always `needed_files`: it is
+    /// lower when an acknowledgement was lost after the node had applied the batch (the next
+    /// diff no longer lists those files), and higher if the node lost acknowledged files
+    /// between rounds.
+    pub files_sent: usize,
+    /// Body bytes of acknowledged upload POSTs (same basis as `files_sent`).
+    pub wire_bytes: u64,
+    /// Acknowledged upload POSTs (same basis as `files_sent`).
+    pub batches: usize,
+    /// Reconnect-and-resume rounds taken.
+    pub retries: u32,
+}
+
+/// Why one sync round stopped.
+#[derive(Debug)]
+enum SyncFault {
+    /// Transport drop or explicit back-pressure: reconnect, re-diff, resume.
+    Retryable(String),
+    /// Nothing a retry can fix (auth, limits, bad input, local I/O).
+    Fatal(String),
+}
+
+/// Pure: may this non-200 reply be retried after a reconnect? Only explicit back-pressure.
+fn reply_is_retryable(status: u16, body: &str) -> bool {
+    status == 429 || (status == 503 && body.contains("F-BUSY"))
+}
+
+/// Pure: errors from re-establishing the node that make further retries pointless.
+fn reconnect_error_is_fatal(e: &str) -> bool {
+    [
+        "F-AUTH:",
+        "F-NODE-ID-MISMATCH:",
+        "F-CONFIG:",
+        "F-INPUT:",
+        "F-DEPLOY-PENDING:",
+    ]
+    .iter()
+    .any(|p| e.starts_with(p))
+}
+
+/// Pure: a daemon awaiting a deploy commit refuses every upload with `503 F-DEPLOY-PENDING`,
+/// and both daemons send it before reading the body, so a large batch sees only a reset.
+/// Health still answers 200 but flags `deploy_pending` (oldlapd 1.10.1 too), which is how a
+/// reconnect tells this apart from a network drop.
+fn refuse_deploy_pending(node: &str, health: &J) -> Result<(), String> {
+    if health.bool_of("deploy_pending") == Some(true) {
+        Err(format!(
+            "F-DEPLOY-PENDING: node '{node}' is awaiting a deploy commit and refuses uploads"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Pure: wait before retry `n` (1-based); the last configured value repeats, none = no wait.
+fn backoff_before_retry(backoff: &[Duration], n: u32) -> Duration {
+    let idx = (n.max(1) as usize - 1).min(backoff.len().saturating_sub(1));
+    backoff.get(idx).copied().unwrap_or(Duration::ZERO)
+}
+
+/// Pure: splits `need` (kept in order) into upload batches of at most `max_files` files and
+/// `max_raw` raw bytes; a single file larger than `max_raw` forms a batch of its own.
+fn plan_upload_batches(
+    need: &[String],
+    man: &Manifest,
+    max_raw: u64,
+    max_files: usize,
+) -> Vec<Vec<String>> {
+    let max_files = max_files.max(1);
+    let mut batches = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut cur_raw = 0u64;
+    for rel in need {
+        let size = man.get(rel).map(|e| e.size).unwrap_or(0);
+        if !cur.is_empty() && (cur.len() >= max_files || cur_raw.saturating_add(size) > max_raw) {
+            batches.push(std::mem::take(&mut cur));
+            cur_raw = 0;
+        }
+        cur_raw = cur_raw.saturating_add(size);
+        cur.push(rel.clone());
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    batches
+}
+
+fn diff_body(entries: &[(&String, &FileEntry)], excludes: &[String], force_hash: bool) -> String {
+    let chunk: Manifest = entries
+        .iter()
+        .map(|(k, e)| ((*k).clone(), (*e).clone()))
+        .collect();
+    J::obj()
+        .with("manifest", manifest_to_json(&chunk))
+        .with("excludes", J::Arr(excludes.iter().map(J::s).collect()))
+        .with("force_hash", J::b(force_hash))
+        .to_json()
+}
+
+/// Pure: serialized diff bodies covering `man` in order. Each holds at most `max_entries`
+/// entries and, unless it is a single entry, at most `max_bytes` bytes (measured on the real
+/// serializer, which writes non-ASCII paths as `\uXXXX`). An empty tree still yields one body
+/// so the node sees a diff round-trip exactly as before.
+fn plan_diff_bodies(
+    man: &Manifest,
     excludes: &[String],
     force_hash: bool,
-) -> Result<(usize, u64, usize), String> {
-    let cache_path = local_hash_cache_path(local_dir);
-    let manifest = scan_manifest(local_dir, excludes, Some(&cache_path), force_hash)?;
-    if target_os == "windows" {
+    max_entries: usize,
+    max_bytes: usize,
+) -> Vec<String> {
+    let entries: Vec<(&String, &FileEntry)> = man.iter().collect();
+    if entries.is_empty() {
+        return vec![diff_body(&[], excludes, force_hash)];
+    }
+    let mut bodies = Vec::new();
+    let mut stack: Vec<&[(&String, &FileEntry)]> =
+        entries.chunks(max_entries.max(1)).rev().collect();
+    while let Some(slice) = stack.pop() {
+        let body = diff_body(slice, excludes, force_hash);
+        if body.len() > max_bytes && slice.len() > 1 {
+            let (head, tail) = slice.split_at(slice.len() / 2);
+            stack.push(tail);
+            stack.push(head);
+        } else {
+            bodies.push(body);
+        }
+    }
+    bodies
+}
+
+/// Strict read of a 200 diff reply: `need` must be an array of paths from the local manifest.
+/// A reply without it, or with anything else in it, is a protocol error and never "nothing
+/// needed", which would report success without sending a byte.
+fn need_from_diff_reply(rep: &J, man: &Manifest) -> Result<Vec<String>, String> {
+    let Some(arr) = rep.arr_of("need") else {
+        return Err("reply has no \"need\" array".into());
+    };
+    arr.iter()
+        .map(|x| match x {
+            J::Str(s) if man.contains_key(s) => Ok(s.clone()),
+            J::Str(s) => Err(format!(
+                "reply needs '{s}', which is not in the local manifest"
+            )),
+            other => Err(format!(
+                "reply \"need\" holds a non-path value: {}",
+                other.to_json()
+            )),
+        })
+        .collect()
+}
+
+fn check_sync_reply(status: u16, body: &[u8], label: &str) -> Result<(), SyncFault> {
+    if status == 200 {
+        return Ok(());
+    }
+    let txt = String::from_utf8_lossy(body);
+    let msg = format!("F-SYNC: {label} HTTP {status}: {txt}");
+    if reply_is_retryable(status, &txt) {
+        Err(SyncFault::Retryable(msg))
+    } else {
+        Err(SyncFault::Fatal(msg))
+    }
+}
+
+/// One diff -> upload round over `conn`. Progress persists on the node: every acknowledged
+/// batch is already unpacked there, so the next round's diff lists only what is still missing.
+fn sync_round(
+    conn: &mut ClientConn,
+    man: &Manifest,
+    spec: &SyncSpec,
+    tuning: &SyncTuning,
+    stats: &mut SyncStats,
+    first_diff_done: &mut bool,
+) -> Result<(), SyncFault> {
+    let diff_path = format!("/v1/ws/{}/diff", spec.ws);
+    let bodies = plan_diff_bodies(
+        man,
+        spec.excludes,
+        spec.force_hash,
+        tuning.diff_max_entries,
+        tuning.diff_max_body_bytes,
+    );
+    // Pieces are capped, but every piece repeats the exclude list and a lone entry is never
+    // split: whatever still exceeds the daemons' control cap would only earn a 413 and a reset.
+    if let Some(b) = bodies.iter().find(|b| b.len() > MAX_CONTROL_BODY_BYTES) {
+        return Err(SyncFault::Fatal(format!(
+            "F-INPUT: a diff request for ws={} would be {} bytes, over the node's {} byte control cap (shorten the --exclude list)",
+            spec.ws,
+            b.len(),
+            MAX_CONTROL_BODY_BYTES
+        )));
+    }
+    let n_diff = bodies.len();
+    let mut need = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let label = format!("diff {}/{n_diff}", i + 1);
+        let (st, rbody) = conn
+            .request(
+                "POST",
+                &diff_path,
+                "application/json",
+                body.as_bytes(),
+                Duration::from_secs(120),
+            )
+            .map_err(|e| SyncFault::Retryable(format!("{e} [{label}]")))?;
+        check_sync_reply(st, &rbody, &label)?;
+        let rep = parse_json(&String::from_utf8_lossy(&rbody))
+            .map_err(|e| SyncFault::Fatal(format!("F-SYNC: {label} reply: {e}")))?;
+        need.extend(
+            need_from_diff_reply(&rep, man)
+                .map_err(|e| SyncFault::Fatal(format!("F-SYNC: {label} {e}")))?,
+        );
+    }
+    if !*first_diff_done {
+        stats.needed_files = need.len();
+        *first_diff_done = true;
+    }
+
+    let batches = plan_upload_batches(
+        &need,
+        man,
+        tuning.batch_max_raw_bytes,
+        tuning.batch_max_files,
+    );
+    let n_up = batches.len();
+    if n_up > 1 {
+        eprintln!(
+            "[pcompute] sync ws={}: sending {} file(s) in {n_up} batches",
+            spec.ws,
+            need.len()
+        );
+    }
+    let upload_path = format!("/v1/ws/{}/upload", spec.ws);
+    for (i, batch) in batches.iter().enumerate() {
+        let label = format!("upload batch {}/{n_up} ({} files)", i + 1, batch.len());
+        let (pack, pstats) = pack_files_to_vec(spec.local_dir, batch, man, MAX_UPLOAD_BODY_BYTES)
+            .map_err(SyncFault::Fatal)?;
+        let (st, rbody) = conn
+            .request(
+                "POST",
+                &upload_path,
+                "application/octet-stream",
+                &pack,
+                Duration::from_secs(300),
+            )
+            .map_err(|e| SyncFault::Retryable(format!("{e} [{label}]")))?;
+        check_sync_reply(st, &rbody, &label)?;
+        stats.batches += 1;
+        stats.files_sent += batch.len();
+        stats.wire_bytes += pstats.wire_bytes;
+    }
+    Ok(())
+}
+
+/// Pushes `spec.local_dir` to the node behind `conn` in bounded diff/upload requests. On a
+/// transport drop (or explicit back-pressure) it swaps in a fresh connection from `reconnect`,
+/// re-diffs, and sends only what the node still lacks. It stops after `tuning.max_attempts`
+/// tries, and starts no new try once `tuning.retry_window` has passed since the first failure.
+/// `ClientConn::request` itself still never retries a POST: resuming here is safe because diff
+/// is read-only and the node unpacks each upload into place file by file (`.ocpart` + rename).
+pub fn sync_push_conn(
+    conn: &mut ClientConn,
+    reconnect: &mut dyn FnMut() -> Result<ClientConn, String>,
+    spec: &SyncSpec,
+    tuning: &SyncTuning,
+) -> Result<SyncStats, String> {
+    let cache_path = spec
+        .cache_path
+        .clone()
+        .unwrap_or_else(|| local_hash_cache_path(spec.local_dir));
+    let manifest = scan_manifest(
+        spec.local_dir,
+        spec.excludes,
+        Some(&cache_path),
+        spec.force_hash,
+    )?;
+    if spec.target_os == "windows" {
         let keys: Vec<String> = manifest.keys().cloned().collect();
         if let Some((a, b)) = find_case_collision(&keys) {
             return Err(format!(
@@ -835,46 +1266,163 @@ pub fn sync_push_conn(
             ));
         }
     }
-    let excl_j = J::Arr(excludes.iter().map(J::s).collect());
-    let diff_req = J::obj()
-        .with("manifest", manifest_to_json(&manifest))
-        .with("excludes", excl_j)
-        .with("force_hash", J::b(force_hash))
-        .to_json();
-    let (st, body) = conn.request(
-        "POST",
-        &format!("/v1/ws/{ws}/diff"),
-        "application/json",
-        diff_req.as_bytes(),
-        Duration::from_secs(120),
+    let mut stats = SyncStats {
+        total_files: manifest.len(),
+        ..SyncStats::default()
+    };
+    let max_attempts = tuning.max_attempts.max(1);
+    let mut attempt = 1u32;
+    let mut first_failure: Option<Instant> = None;
+    let mut first_diff_done = false;
+    loop {
+        let mut last_err = match sync_round(
+            conn,
+            &manifest,
+            spec,
+            tuning,
+            &mut stats,
+            &mut first_diff_done,
+        ) {
+            Ok(()) => return Ok(stats),
+            Err(SyncFault::Fatal(e)) => return Err(e),
+            Err(SyncFault::Retryable(e)) => e,
+        };
+        let since = *first_failure.get_or_insert_with(Instant::now);
+        loop {
+            let spent = since.elapsed();
+            let wait = backoff_before_retry(&tuning.backoff, attempt);
+            // A try may start only inside the window, so one whose backoff would end at or past
+            // it is never started (rather than slept toward and begun late).
+            if attempt >= max_attempts || spent.saturating_add(wait) >= tuning.retry_window {
+                return Err(format!(
+                    "{last_err} (sync ws={} gave up after {attempt} attempt(s) and {}s of retrying; node acknowledged {}/{} needed file(s); rerunning resumes from the diff)",
+                    spec.ws,
+                    spent.as_secs(),
+                    stats.files_sent.min(stats.needed_files),
+                    stats.needed_files
+                ));
+            }
+            attempt += 1;
+            eprintln!(
+                "[pcompute] sync ws={}: {last_err}; reconnecting in {}ms (attempt {attempt}/{max_attempts})",
+                spec.ws,
+                wait.as_millis()
+            );
+            thread::sleep(wait);
+            match reconnect() {
+                Ok(fresh) => {
+                    *conn = fresh;
+                    stats.retries += 1;
+                    break;
+                }
+                Err(e) if reconnect_error_is_fatal(&e) => return Err(e),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+}
+
+/// Pure: lock file for one (node, ws) pair. Both parts are reduced to `[A-Za-z0-9_-]`, so a
+/// name can never point outside `<state_dir>/locks`, and joined by '.', which that never
+/// produces, so two different pairs never share a file.
+fn sync_lock_path(state_dir: &Path, node: &str, ws: &str) -> PathBuf {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    state_dir
+        .join("locks")
+        .join(format!("sync_{}.{}.lock", clean(node), clean(ws)))
+}
+
+/// Takes the OS file lock that lets only one local `pcompute` sync a given (node, ws) at a time.
+/// Upload batches are separate requests and the node's workspace mutex spans one request only,
+/// so two concurrent syncs could otherwise interleave batches and leave a mix of both trees.
+/// The OS drops the lock with the handle (crash included), so it never goes stale. The key is
+/// the node's name in `nodes.json`: two names for one daemon are not ordered, and neither are
+/// syncs from other machines. Nothing is written into the file: Windows locks are mandatory,
+/// so other processes could not read a holder PID from it anyway.
+fn lock_sync_slot(path: &Path, wait: Duration, what: &str) -> Result<fs::File, String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("F-IO: mkdir {}: {e}", dir.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("F-IO: open {}: {e}", path.display()))?;
+    let t0 = Instant::now();
+    let mut announced = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(format!("F-IO: lock {}: {e}", path.display()));
+            }
+        }
+        let waited = t0.elapsed();
+        if waited >= wait {
+            return Err(format!(
+                "F-SYNC-LOCK: another local pcompute is still syncing {what} after {}s (lock {})",
+                waited.as_secs(),
+                path.display()
+            ));
+        }
+        if !announced {
+            announced = true;
+            eprintln!(
+                "[pcompute] sync {what}: another local pcompute is syncing the same workspace; waiting up to {}s",
+                wait.as_secs()
+            );
+        }
+        thread::sleep(wait.saturating_sub(waited).min(Duration::from_millis(200)));
+    }
+}
+
+/// How a sync re-establishes its node after a drop: `connect_node` (tunnel respawn, node-id
+/// check included), then a node that now refuses uploads ends the sync.
+fn reconnect_node_for_sync(node: &NodeConfig) -> Result<(ClientConn, NodeProbeResult), String> {
+    let (conn, probe) = connect_node(node)?;
+    refuse_deploy_pending(&node.name, &probe.health)?;
+    Ok((conn, probe))
+}
+
+/// Production entry: `sync_push_conn` with default tuning under the local (node, ws) sync lock,
+/// re-establishing the node (SSH tunnel respawn and node-id check included) through
+/// `connect_node`. Returns the fresh probe when the connection was replaced, so callers can
+/// report the transport actually used.
+pub fn sync_push_node(
+    node: &NodeConfig,
+    conn: &mut ClientConn,
+    spec: &SyncSpec,
+) -> Result<(SyncStats, Option<NodeProbeResult>), String> {
+    let what = format!("ws={} to node '{}'", spec.ws, node.name);
+    let _slot = lock_sync_slot(
+        &sync_lock_path(&default_state_dir(), &node.name, spec.ws),
+        SYNC_LOCK_WAIT,
+        &what,
     )?;
-    if st != 200 {
-        return Err(format!(
-            "F-SYNC: diff HTTP {st}: {}",
-            String::from_utf8_lossy(&body)
-        ));
-    }
-    let rep = parse_json(&String::from_utf8_lossy(&body))?;
-    let need = str_array(&rep, "need");
-    if need.is_empty() {
-        return Ok((0, 0, manifest.len()));
-    }
-    let (pack, stats) = pack_files_to_vec(local_dir, &need, &manifest, MAX_UPLOAD_BODY_BYTES)?;
-    let wire_bytes = stats.wire_bytes;
-    let (ust, ubody) = conn.request(
-        "POST",
-        &format!("/v1/ws/{ws}/upload"),
-        "application/octet-stream",
-        &pack,
-        Duration::from_secs(300),
-    )?;
-    if ust != 200 {
-        return Err(format!(
-            "F-SYNC: upload HTTP {ust}: {}",
-            String::from_utf8_lossy(&ubody)
-        ));
-    }
-    Ok((need.len(), wire_bytes, manifest.len()))
+    let mut fresh_probe: Option<NodeProbeResult> = None;
+    let stats = {
+        let mut reconnect = || {
+            reconnect_node_for_sync(node).map(|(c, p)| {
+                fresh_probe = Some(p);
+                c
+            })
+        };
+        sync_push_conn(conn, &mut reconnect, spec, &SyncTuning::default())?
+    };
+    Ok((stats, fresh_probe))
 }
 
 pub fn sync_pull_conn(
@@ -1036,7 +1584,7 @@ pub fn route_sync_and_submit(
     let mut skip_reasons: Vec<String> = Vec::new();
 
     for node in candidates {
-        let (mut conn, probe) = match connect_node(&node) {
+        let (mut conn, mut probe) = match connect_node(&node) {
             Ok(pair) => pair,
             Err(e) => {
                 if !auto_mode || e.starts_with("F-AUTH:") || e.starts_with("F-NODE-ID-MISMATCH:") {
@@ -1099,23 +1647,30 @@ pub fn route_sync_and_submit(
 
         if let Some(dir) = sync_dir {
             let t_sync = Instant::now();
-            let (uploaded, wire_b, total_f) = sync_push_conn(
-                &mut conn,
-                &probe.caps.os,
-                &opts.workspace,
-                dir,
+            let target_os = probe.caps.os.clone();
+            let spec = SyncSpec {
+                target_os: &target_os,
+                ws: &opts.workspace,
+                local_dir: dir,
                 excludes,
                 force_hash,
-            )
-            .map_err(|e| (3, e))?;
+                cache_path: None,
+            };
+            // Sync stays pre-submit, so a resumed sync can never double-run the job (INV-02).
+            let (st, fresh) = sync_push_node(&node, &mut conn, &spec).map_err(|e| (3, e))?;
+            if let Some(p) = fresh {
+                probe = p;
+            }
             eprintln!(
-                "[pcompute] node={} ({}) sync ws={} files={}/{} wire={}B ({}ms)",
+                "[pcompute] node={} ({}) sync ws={} files={}/{} wire={}B batches={} retries={} ({}ms)",
                 node.name,
                 probe.transport,
                 opts.workspace,
-                uploaded,
-                total_f,
-                wire_b,
+                st.needed_files,
+                st.total_files,
+                st.wire_bytes,
+                st.batches,
+                st.retries,
                 t_sync.elapsed().as_millis()
             );
         }
@@ -1362,4 +1917,1174 @@ pub fn print_job_summary(job: &J) -> i32 {
         );
     }
     phase.cli_exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::test_support::TestDaemon;
+    use std::io::BufRead;
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Deterministic xorshift64* so every run builds a byte-identical tree.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn fill(&mut self, buf: &mut [u8]) {
+            for chunk in buf.chunks_mut(8) {
+                let v = self.next_u64().to_le_bytes();
+                chunk.copy_from_slice(&v[..chunk.len()]);
+            }
+        }
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = std::env::temp_dir().join(format!(
+            "pcompute_client_test_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// `text` compressible source-like files spread over nested dirs, plus `bins`
+    /// incompressible blobs of `bin_size` bytes (a Unity-project-shaped tree).
+    fn write_tree(root: &Path, text: usize, bins: usize, bin_size: usize, seed: u64) {
+        let mut rng = Rng(seed | 1);
+        for i in 0..text {
+            let dir = root.join(format!("src/mod_{:02}/sub_{}", i % 37, i % 5));
+            fs::create_dir_all(&dir).unwrap();
+            let lines = 8 + (rng.next_u64() % 120) as usize;
+            let mut s = String::new();
+            for l in 0..lines {
+                let v = rng.next_u64() % 1000;
+                s.push_str(&format!(
+                    "    public int Method_{i}_{l}() {{ return Value{v}; }}\n"
+                ));
+            }
+            fs::write(dir.join(format!("File{i:05}.cs")), s).unwrap();
+        }
+        let bdir = root.join("assets/bin");
+        fs::create_dir_all(&bdir).unwrap();
+        let mut buf = vec![0u8; bin_size];
+        for i in 0..bins {
+            rng.fill(&mut buf);
+            fs::write(bdir.join(format!("blob{i:04}.dat")), &buf).unwrap();
+        }
+    }
+
+    fn manifest_pairs(root: &Path) -> Vec<(String, u64, String)> {
+        scan_manifest(root, &default_excludes(), None, true)
+            .unwrap()
+            .into_iter()
+            .map(|(k, e)| (k, e.size, e.sha256))
+            .collect()
+    }
+
+    #[derive(Clone, Copy)]
+    enum Cut {
+        Never,
+        /// Sever the connection once, when cumulative upload body bytes reach N.
+        OnceAtUploadBytes(usize),
+        /// Sever every upload as soon as its body starts (an outage that never ends).
+        EveryUpload,
+    }
+
+    #[derive(Default)]
+    struct ProxyLog {
+        /// (method, path, content_length) of every request, in arrival order.
+        reqs: Vec<(String, String, usize)>,
+        upload_bytes: usize,
+        cuts: usize,
+    }
+
+    /// Loopback TCP proxy standing in for the SSH tunnel: parses HTTP/1.1 request framing so it
+    /// can log every request and sever both directions mid-body like a dying tunnel.
+    struct FaultProxy {
+        addr: SocketAddr,
+        log: Arc<Mutex<ProxyLog>>,
+        stop: Arc<AtomicBool>,
+        accept_thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FaultProxy {
+        fn start(upstream: SocketAddr, cut: Cut) -> FaultProxy {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let log = Arc::new(Mutex::new(ProxyLog::default()));
+            let plan = Arc::new(Mutex::new(cut));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (log_acc, stop_acc) = (log.clone(), stop.clone());
+            let accept_thread = thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_acc.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(client) = incoming else { continue };
+                    let Ok(up) = TcpStream::connect(upstream) else {
+                        continue;
+                    };
+                    let (Ok(mut client_w), Ok(mut up_r)) = (client.try_clone(), up.try_clone())
+                    else {
+                        continue;
+                    };
+                    thread::spawn(move || {
+                        let _ = std::io::copy(&mut up_r, &mut client_w);
+                        let _ = client_w.shutdown(Shutdown::Write);
+                    });
+                    let (log_c, plan_c) = (log_acc.clone(), plan.clone());
+                    thread::spawn(move || forward_requests(client, up, &log_c, &plan_c));
+                }
+            });
+            FaultProxy {
+                addr,
+                log,
+                stop,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        fn post_lengths(&self, suffix: &str) -> Vec<usize> {
+            self.log
+                .lock()
+                .unwrap()
+                .reqs
+                .iter()
+                .filter(|(m, p, _)| m == "POST" && p.ends_with(suffix))
+                .map(|(_, _, cl)| *cl)
+                .collect()
+        }
+
+        fn cuts(&self) -> usize {
+            self.log.lock().unwrap().cuts
+        }
+
+        /// Connects and sends `GET /v1/health` at once, as `connect_node` does. A connection
+        /// left without a first request is closed by the daemon's 3 s pre-auth deadline, so a
+        /// slow manifest scan on a loaded machine would otherwise cost an unplanned reconnect.
+        fn try_connect(&self, token: &str) -> Result<ClientConn, String> {
+            let mut conn = ClientConn::connect_raw(
+                "127.0.0.1",
+                self.addr.port(),
+                token.to_string(),
+                Duration::from_secs(2),
+            )?;
+            conn.request("GET", "/v1/health", "", &[], Duration::from_secs(5))?;
+            Ok(conn)
+        }
+
+        fn connect(&self, token: &str) -> ClientConn {
+            self.try_connect(token).unwrap()
+        }
+    }
+
+    impl Drop for FaultProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(h) = self.accept_thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn forward_requests(
+        client: TcpStream,
+        up: TcpStream,
+        log: &Mutex<ProxyLog>,
+        plan: &Mutex<Cut>,
+    ) {
+        let (Ok(rd_stream), Ok(mut up_w)) = (client.try_clone(), up.try_clone()) else {
+            return;
+        };
+        let mut rd = BufReader::new(rd_stream);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let mut head = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                match rd.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = up.shutdown(Shutdown::Write);
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                let end = line == b"\r\n";
+                head.extend_from_slice(&line);
+                if end {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            let mut first = text.lines().next().unwrap_or("").split_whitespace();
+            let method = first.next().unwrap_or("").to_string();
+            let path = first.next().unwrap_or("").to_string();
+            let cl = text
+                .lines()
+                .filter_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .next()
+                .unwrap_or(0);
+            let is_upload = method == "POST" && path.ends_with("/upload");
+            log.lock().unwrap().reqs.push((method, path, cl));
+            if up_w.write_all(&head).is_err() {
+                return;
+            }
+            let mut remaining = cl;
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let n = match rd.read(&mut buf[..want]) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                if is_upload {
+                    let mut lg = log.lock().unwrap();
+                    lg.upload_bytes += n;
+                    let mut p = plan.lock().unwrap();
+                    let cut_now = match *p {
+                        Cut::Never => false,
+                        Cut::EveryUpload => true,
+                        Cut::OnceAtUploadBytes(at) => lg.upload_bytes >= at,
+                    };
+                    if cut_now {
+                        if let Cut::OnceAtUploadBytes(_) = *p {
+                            *p = Cut::Never;
+                        }
+                        lg.cuts += 1;
+                        drop(p);
+                        drop(lg);
+                        let _ = client.shutdown(Shutdown::Both);
+                        let _ = up.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
+                if up_w.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+                remaining -= n;
+            }
+        }
+    }
+
+    /// Source tree plus a private hash-cache file, so tests never touch ~/.pocket-compute.
+    struct Fixture {
+        src: PathBuf,
+        cache_dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            Fixture {
+                src: scratch_dir(&format!("{tag}_src")),
+                cache_dir: scratch_dir(&format!("{tag}_cache")),
+            }
+        }
+
+        fn spec<'a>(&'a self, ws: &'a str) -> SyncSpec<'a> {
+            SyncSpec {
+                target_os: "windows",
+                ws,
+                local_dir: &self.src,
+                excludes: &[],
+                force_hash: false,
+                cache_path: Some(self.cache_dir.join("hash_cache.json")),
+            }
+        }
+
+        /// A `nodes.json` entry that reaches `daemon` directly, so `connect_node` runs for real.
+        fn node_for(&self, daemon: &TestDaemon, name: &str) -> NodeConfig {
+            let token_file = self.cache_dir.join(format!("{name}.token"));
+            fs::write(&token_file, daemon.token()).unwrap();
+            NodeConfig {
+                name: name.into(),
+                node_id: None,
+                priority: 0,
+                overflow_ram_mb: 0,
+                local_port: daemon.addr.port(),
+                remote_port: daemon.addr.port(),
+                token_file,
+                adb_serial: None,
+                ssh_host: None,
+                ssh_port: None,
+                ssh_user: None,
+                direct_host: Some("127.0.0.1".into()),
+                legacy_profile: None,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.src);
+            let _ = fs::remove_dir_all(&self.cache_dir);
+        }
+    }
+
+    fn no_wait_tuning() -> SyncTuning {
+        SyncTuning {
+            backoff: vec![Duration::ZERO],
+            ..SyncTuning::default()
+        }
+    }
+
+    /// Regression (2026-12-03 oldlap os error 10054): a tunnel drop while the delta is in flight
+    /// must not fail the sync; it reconnects, re-diffs, and sends only what the node still lacks.
+    /// Before the fix the whole 1210-file delta went out as one POST and this failed with
+    /// `F-NET: HTTP POST failed: ... (os error 10054)`.
+    #[test]
+    fn sync_resumes_after_tunnel_drop_mid_upload() {
+        let daemon = TestDaemon::start("sync_drop_resume");
+        let proxy = FaultProxy::start(daemon.addr, Cut::OnceAtUploadBytes(9 * 1024 * 1024));
+        let fx = Fixture::new("drop_resume");
+        write_tree(&fx.src, 1100, 110, 96 * 1024, 0x5EED);
+        let token = daemon.token();
+        let mut conn = proxy.connect(&token);
+        let reconnects = std::cell::Cell::new(0u32);
+        let mut reconnect = || {
+            reconnects.set(reconnects.get() + 1);
+            proxy.try_connect(&token)
+        };
+
+        let res = sync_push_conn(
+            &mut conn,
+            &mut reconnect,
+            &fx.spec("drop_resume"),
+            &no_wait_tuning(),
+        );
+
+        let st = res.expect("sync must survive a mid-upload tunnel drop");
+        assert_eq!(proxy.cuts(), 1, "fault was not injected");
+        assert_eq!(reconnects.get(), 1);
+        assert_eq!(st.retries, 1);
+        assert_eq!((st.total_files, st.needed_files), (1210, 1210));
+        assert_eq!(
+            st.files_sent, st.needed_files,
+            "batches acknowledged before the drop must not be sent again: {st:?}"
+        );
+        assert!(st.batches >= 3, "delta was not split: {st:?}");
+        let ups = proxy.post_lengths("/upload");
+        assert_eq!(
+            ups.len(),
+            st.batches + 1,
+            "acknowledged batches + the severed one"
+        );
+        assert!(
+            ups.iter().all(|&cl| cl <= 8 * 1024 * 1024 + 256 * 1024),
+            "upload POST over the batch cap: {ups:?}"
+        );
+        assert_eq!(proxy.post_lengths("/diff").len(), 2, "one diff per round");
+        assert_eq!(
+            manifest_pairs(&fx.src),
+            manifest_pairs(&daemon.ws_root("drop_resume"))
+        );
+    }
+
+    #[test]
+    fn sync_splits_many_files_into_bounded_diff_and_upload_requests() {
+        let daemon = TestDaemon::start("sync_many_files");
+        let proxy = FaultProxy::start(daemon.addr, Cut::Never);
+        let fx = Fixture::new("many_files");
+        write_tree(&fx.src, 1500, 0, 0, 0xF11E5);
+        let tuning = SyncTuning {
+            batch_max_raw_bytes: 512 * 1024,
+            batch_max_files: 200,
+            diff_max_entries: 400,
+            diff_max_body_bytes: 32 * 1024,
+            max_attempts: 1,
+            retry_window: Duration::ZERO,
+            backoff: Vec::new(),
+        };
+        let mut conn = proxy.connect(&daemon.token());
+        let mut no_reconnect =
+            || -> Result<ClientConn, String> { Err("F-TEST: reconnect not expected".into()) };
+
+        let st = sync_push_conn(
+            &mut conn,
+            &mut no_reconnect,
+            &fx.spec("many_files"),
+            &tuning,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (st.total_files, st.needed_files, st.files_sent),
+            (1500, 1500, 1500)
+        );
+        assert_eq!(st.retries, 0);
+        let diffs = proxy.post_lengths("/diff");
+        assert!(diffs.len() >= 4, "manifest was not chunked: {diffs:?}");
+        assert!(
+            diffs.iter().all(|&cl| cl <= 32 * 1024),
+            "diff body over cap: {diffs:?}"
+        );
+        let ups = proxy.post_lengths("/upload");
+        assert!(ups.len() >= 8, "delta was not split: {ups:?}");
+        assert_eq!(ups.len(), st.batches);
+        assert!(
+            ups.iter().all(|&cl| cl <= 512 * 1024 + 64 * 1024),
+            "upload POST over cap: {ups:?}"
+        );
+        assert_eq!(
+            manifest_pairs(&fx.src),
+            manifest_pairs(&daemon.ws_root("many_files"))
+        );
+
+        // An unchanged tree re-syncs with diffs only.
+        let again = sync_push_conn(
+            &mut conn,
+            &mut no_reconnect,
+            &fx.spec("many_files"),
+            &tuning,
+        )
+        .unwrap();
+        assert_eq!((again.needed_files, again.batches), (0, 0));
+    }
+
+    #[test]
+    fn sync_gives_up_with_resume_hint_when_outage_outlasts_attempts() {
+        let daemon = TestDaemon::start("sync_endless_outage");
+        let proxy = FaultProxy::start(daemon.addr, Cut::EveryUpload);
+        let fx = Fixture::new("endless_outage");
+        write_tree(&fx.src, 20, 2, 64 * 1024, 3);
+        let tuning = SyncTuning {
+            max_attempts: 3,
+            ..no_wait_tuning()
+        };
+        let token = daemon.token();
+        let mut conn = proxy.connect(&token);
+        let calls = std::cell::Cell::new(0u32);
+        let mut reconnect = || {
+            calls.set(calls.get() + 1);
+            proxy.try_connect(&token)
+        };
+
+        let err = sync_push_conn(
+            &mut conn,
+            &mut reconnect,
+            &fx.spec("endless_outage"),
+            &tuning,
+        )
+        .unwrap_err();
+
+        assert!(err.starts_with("F-NET:"), "{err}");
+        assert!(err.contains("/v1/ws/endless_outage/upload"), "{err}");
+        assert!(err.contains("upload batch 1/1"), "{err}");
+        assert!(err.contains("gave up after 3 attempt(s)"), "{err}");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(proxy.cuts(), 3);
+    }
+
+    /// An outage that outlasts the retry window ends the sync even with tries left, so the
+    /// socket timeouts of many tries cannot add up to tens of minutes.
+    #[test]
+    fn sync_starts_no_new_try_once_the_retry_window_has_passed() {
+        let daemon = TestDaemon::start("sync_window");
+        let proxy = FaultProxy::start(daemon.addr, Cut::EveryUpload);
+        let fx = Fixture::new("window");
+        write_tree(&fx.src, 10, 1, 64 * 1024, 5);
+        let tuning = SyncTuning {
+            max_attempts: 100,
+            retry_window: Duration::ZERO,
+            ..no_wait_tuning()
+        };
+        let token = daemon.token();
+        let mut conn = proxy.connect(&token);
+        let calls = std::cell::Cell::new(0u32);
+        let mut reconnect = || {
+            calls.set(calls.get() + 1);
+            proxy.try_connect(&token)
+        };
+
+        let err =
+            sync_push_conn(&mut conn, &mut reconnect, &fx.spec("window"), &tuning).unwrap_err();
+
+        assert!(err.starts_with("F-NET:"), "{err}");
+        assert!(err.contains("gave up after 1 attempt(s)"), "{err}");
+        assert_eq!(calls.get(), 0, "no reconnect once the window has closed");
+        assert_eq!(proxy.cuts(), 1);
+    }
+
+    /// A backoff that would end past the window means no try can start inside it: give up at
+    /// once instead of sleeping into the closed window and reconnecting after it.
+    #[test]
+    fn sync_gives_up_at_once_when_the_next_backoff_would_end_past_the_window() {
+        let daemon = TestDaemon::start("sync_window_backoff");
+        let proxy = FaultProxy::start(daemon.addr, Cut::EveryUpload);
+        let fx = Fixture::new("window_backoff");
+        write_tree(&fx.src, 10, 1, 64 * 1024, 6);
+        // The time bound below sits far under this backoff, not near the length of one try,
+        // so a loaded machine cannot fail the test while a sleep still would.
+        let tuning = SyncTuning {
+            max_attempts: 100,
+            retry_window: Duration::from_millis(50),
+            backoff: vec![Duration::from_secs(60)],
+            ..SyncTuning::default()
+        };
+        let token = daemon.token();
+        let mut conn = proxy.connect(&token);
+        let calls = std::cell::Cell::new(0u32);
+        let mut reconnect = || {
+            calls.set(calls.get() + 1);
+            proxy.try_connect(&token)
+        };
+
+        let t0 = Instant::now();
+        let err = sync_push_conn(
+            &mut conn,
+            &mut reconnect,
+            &fx.spec("window_backoff"),
+            &tuning,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("gave up after 1 attempt(s)"), "{err}");
+        assert_eq!(
+            calls.get(),
+            0,
+            "a reconnect started after the window closed"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "slept into a closed window: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// A node awaiting a deploy commit refuses uploads with 503 before reading the body, so a
+    /// large batch sees only a reset; its health still answers 200. The reconnect must notice
+    /// `deploy_pending` and end the sync instead of retrying until the attempts run out.
+    #[test]
+    fn sync_stops_when_a_reconnect_finds_the_node_awaiting_a_deploy_commit() {
+        let daemon = TestDaemon::start("sync_deploy_pending");
+        let fx = Fixture::new("deploy_pending");
+        // One 40 MiB incompressible file travels alone as a 40 MiB POST, far more than loopback
+        // socket buffers absorb, so the early 503 + close lands while the client still writes
+        // (an 8 MiB batch fit the buffers here and the 503 was simply read).
+        write_tree(&fx.src, 4, 1, 40 * 1024 * 1024, 21);
+        let node = fx.node_for(&daemon, "tdaemon");
+        let (mut conn, _) = connect_node(&node).unwrap();
+        daemon.set_deploy_pending(true);
+        let calls = std::cell::Cell::new(0u32);
+        let mut reconnect = || {
+            calls.set(calls.get() + 1);
+            reconnect_node_for_sync(&node).map(|(c, _)| c)
+        };
+        let tuning = SyncTuning {
+            max_attempts: 4,
+            ..no_wait_tuning()
+        };
+
+        let err = sync_push_conn(
+            &mut conn,
+            &mut reconnect,
+            &fx.spec("deploy_pending"),
+            &tuning,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("F-DEPLOY-PENDING"), "{err}");
+        assert!(
+            calls.get() <= 1,
+            "kept retrying a node that refuses uploads: {err}"
+        );
+    }
+
+    /// Every diff body repeats the exclude list, so a huge list can push a body past the
+    /// daemons' 4 MiB control cap; that must fail here, before anything is sent.
+    #[test]
+    fn diff_requests_over_the_control_cap_fail_before_anything_is_sent() {
+        let daemon = TestDaemon::start("sync_huge_excludes");
+        let proxy = FaultProxy::start(daemon.addr, Cut::Never);
+        let fx = Fixture::new("huge_excludes");
+        write_tree(&fx.src, 3, 0, 0, 8);
+        let excludes: Vec<String> = (0..5000)
+            .map(|i| format!("{i:04}{}", "x".repeat(996)))
+            .collect();
+        let spec = SyncSpec {
+            excludes: &excludes,
+            ..fx.spec("huge_excludes")
+        };
+        let mut conn = proxy.connect(&daemon.token());
+        let mut no_reconnect =
+            || -> Result<ClientConn, String> { Err("F-TEST: reconnect not expected".into()) };
+
+        let err =
+            sync_push_conn(&mut conn, &mut no_reconnect, &spec, &no_wait_tuning()).unwrap_err();
+
+        assert!(err.starts_with("F-INPUT:"), "{err}");
+        assert!(
+            proxy.post_lengths("/diff").is_empty(),
+            "an oversized diff was sent"
+        );
+    }
+
+    #[test]
+    fn sync_stops_at_fatal_errors_without_retrying() {
+        let daemon = TestDaemon::start("sync_fatal");
+        let fx = Fixture::new("fatal");
+        write_tree(&fx.src, 5, 1, 4096, 9);
+
+        // A node that rejects the token is final: no second diff. The daemon answers 401 before
+        // it reads the request body and then closes, so the client gets either the 401 itself
+        // or a reset (closing with the body unread sends RST, which can drop the reply). In the
+        // second case the reconnect probe meets the same 401 and stops with F-AUTH, exactly as
+        // `connect_node` does in production.
+        let bad = "b".repeat(64);
+        let proxy = FaultProxy::start(daemon.addr, Cut::Never);
+        let mut conn = proxy.connect(&bad);
+        let calls = std::cell::Cell::new(0u32);
+        let mut reconnect = || -> Result<ClientConn, String> {
+            calls.set(calls.get() + 1);
+            let mut c = ClientConn::connect_raw(
+                "127.0.0.1",
+                proxy.addr.port(),
+                bad.clone(),
+                Duration::from_secs(2),
+            )?;
+            match c.request("GET", "/v1/health", "", &[], Duration::from_secs(5))? {
+                (401 | 403, _) => Err("F-AUTH: node rejected bearer token (HTTP 401)".into()),
+                _ => Ok(c),
+            }
+        };
+        let err = sync_push_conn(
+            &mut conn,
+            &mut reconnect,
+            &fx.spec("fatal"),
+            &no_wait_tuning(),
+        )
+        .unwrap_err();
+        assert!(err.contains("HTTP 401"), "{err}");
+        assert!(calls.get() <= 1, "retried past the auth failure: {err}");
+        assert_eq!(proxy.post_lengths("/diff").len(), 1);
+
+        // Losing auth/identity while reconnecting ends the retry loop at once (INV-10).
+        let cutting = FaultProxy::start(daemon.addr, Cut::EveryUpload);
+        let mut conn = cutting.connect(&daemon.token());
+        let calls = std::cell::Cell::new(0u32);
+        let mut reconnect = || -> Result<ClientConn, String> {
+            calls.set(calls.get() + 1);
+            Err("F-AUTH: node 'oldlap' rejected bearer token (HTTP 401)".into())
+        };
+        let err = sync_push_conn(
+            &mut conn,
+            &mut reconnect,
+            &fx.spec("fatal"),
+            &no_wait_tuning(),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("F-AUTH:"), "{err}");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn sync_retries_explicit_backpressure_then_completes() {
+        let daemon = TestDaemon::start("sync_busy");
+        let proxy = FaultProxy::start(daemon.addr, Cut::Never);
+        let fx = Fixture::new("busy");
+        write_tree(&fx.src, 30, 2, 32 * 1024, 11);
+        // The node's in-flight body budget is saturated: it answers 503 F-BUSY and closes.
+        daemon.set_body_budget_saturated(true);
+        let token = daemon.token();
+        let mut conn = proxy.connect(&token);
+        let mut reconnect = || {
+            daemon.set_body_budget_saturated(false);
+            proxy.try_connect(&token)
+        };
+
+        let st = sync_push_conn(
+            &mut conn,
+            &mut reconnect,
+            &fx.spec("busy"),
+            &no_wait_tuning(),
+        )
+        .unwrap();
+
+        assert_eq!(st.retries, 1);
+        assert_eq!(st.files_sent, 32);
+        assert_eq!(
+            manifest_pairs(&fx.src),
+            manifest_pairs(&daemon.ws_root("busy"))
+        );
+    }
+
+    #[test]
+    fn upload_batches_respect_caps_and_keep_order() {
+        let mut man = Manifest::new();
+        let sizes = [10u64, 20, 30, 1000, 5, 5, 5, 5, 5];
+        let need: Vec<String> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let k = format!("f{i}");
+                man.insert(
+                    k.clone(),
+                    FileEntry {
+                        size: *s,
+                        mtime_ns: 0,
+                        sha256: String::new(),
+                    },
+                );
+                k
+            })
+            .collect();
+
+        let got = plan_upload_batches(&need, &man, 60, 3);
+
+        let want: Vec<Vec<String>> = [
+            &["f0", "f1", "f2"][..],
+            &["f3"],
+            &["f4", "f5", "f6"],
+            &["f7", "f8"],
+        ]
+        .iter()
+        .map(|b| b.iter().map(|s| s.to_string()).collect())
+        .collect();
+        assert_eq!(
+            got, want,
+            "oversized f3 travels alone; caps hold; order kept"
+        );
+        assert!(plan_upload_batches(&[], &man, 60, 3).is_empty());
+        assert_eq!(plan_upload_batches(&need[..2], &man, 1000, 0).len(), 2);
+    }
+
+    fn entry(size: u64, hash_byte: &str) -> FileEntry {
+        FileEntry {
+            size,
+            mtime_ns: 0,
+            sha256: hash_byte.repeat(32),
+        }
+    }
+
+    /// The parse budget both daemons give a control body (`json_scratch` in daemon.rs;
+    /// oldlapd 1.10.1 computes it the same way, with the same 24 MiB cap and JSON parser).
+    fn daemon_parse_budget(body_len: usize) -> usize {
+        body_len
+            .saturating_mul(16)
+            .clamp(64 * 1024, 24 * 1024 * 1024)
+    }
+
+    /// Manifest of `n` entries with zero-padded hex keys `key_len` long (size 0: the smallest
+    /// entry for a given key, so the most entries per body byte).
+    fn hex_tree(n: usize, key_len: usize) -> Manifest {
+        (0..n)
+            .map(|i| (format!("{i:0key_len$x}"), entry(0, "ab")))
+            .collect()
+    }
+
+    fn chunk_len(body: &str) -> usize {
+        let j = parse_json(body).unwrap();
+        crate::proto::manifest_from_json(j.get("manifest").unwrap())
+            .unwrap()
+            .len()
+    }
+
+    /// What binds a diff body is the daemons' 24 MiB JSON parse budget, not the 4 MiB body
+    /// cap: an entry costs about 816 B of it, so short keys hit the budget at 30,836 entries
+    /// (`measure_diff_parse_capacity`) while their body is still under 3 MiB. Bodies at the
+    /// default caps must parse there with margin; ordinary trees must stay one body (the old
+    /// daemon rescans the whole remote tree per diff); every piece must parse.
+    #[test]
+    fn default_diff_caps_fit_the_daemon_parse_budget() {
+        let t = SyncTuning::default();
+        assert!(t.diff_max_body_bytes + 512 * 1024 <= crate::proto::MAX_CONTROL_BODY_BYTES);
+        let parses =
+            |b: &str| crate::json::parse_json_bounded(b, daemon_parse_budget(b.len())).is_ok();
+        let plan = |m: &Manifest| {
+            plan_diff_bodies(
+                m,
+                &default_excludes(),
+                false,
+                t.diff_max_entries,
+                t.diff_max_body_bytes,
+            )
+        };
+
+        // Exactly at the entry cap with the shortest keys.
+        let short = plan(&hex_tree(t.diff_max_entries, 5));
+        assert_eq!(short.len(), 1);
+        assert_eq!(
+            chunk_len(&short[0]),
+            t.diff_max_entries,
+            "not at the entry cap"
+        );
+        assert!(
+            parses(&short[0]),
+            "short keys at the entry cap overrun the budget"
+        );
+
+        // At the entry cap and just under the byte cap together: the largest body sent.
+        let key_len = (t.diff_max_body_bytes / t.diff_max_entries).saturating_sub(84);
+        let full = plan(&hex_tree(t.diff_max_entries, key_len));
+        assert_eq!(full.len(), 1);
+        assert_eq!(
+            chunk_len(&full[0]),
+            t.diff_max_entries,
+            "not at the entry cap"
+        );
+        assert!(
+            full[0].len() > t.diff_max_body_bytes * 9 / 10,
+            "body {}B is not near the byte cap",
+            full[0].len()
+        );
+        assert!(parses(&full[0]), "a body at both caps overruns the budget");
+
+        // 35,000 short names: 3.08 MB fits the byte cap, but as one body it overruns the
+        // budget (`f00000`..`f34999`, COS round 2). It must split, and every piece must parse.
+        let many: Manifest = (0..35_000usize)
+            .map(|i| (format!("f{i:05}"), entry(0, "ab")))
+            .collect();
+        let bodies = plan(&many);
+        assert!(bodies.len() >= 2, "35k short names went out as one body");
+        assert!(bodies.iter().all(|b| parses(b)));
+
+        // 12,000 Unity-shaped paths: one body, so one remote scan.
+        let mut typical = Manifest::new();
+        for i in 0..12_000u32 {
+            typical.insert(
+                format!(
+                    "Assets/Scripts/Module_{:02}/Systems/Component_{i:05}.cs",
+                    i % 40
+                ),
+                entry(u64::from(i) * 97, "ab"),
+            );
+        }
+        assert_eq!(plan(&typical).len(), 1);
+
+        // Long Korean paths (each char written as a 6-byte `\uXXXX`) split on bytes and still
+        // cover every entry in order.
+        let mut korean = Manifest::new();
+        for i in 0..9000u32 {
+            korean.insert(
+                format!(
+                    "Assets/한글 폴더/아주 긴 경로 이름_{i:05}/{}/파일_{i:05}.cs",
+                    "깊은폴더".repeat(8)
+                ),
+                entry(u64::from(i), "ab"),
+            );
+        }
+        let bodies = plan_diff_bodies(
+            &korean,
+            &default_excludes(),
+            false,
+            t.diff_max_entries,
+            t.diff_max_body_bytes,
+        );
+        assert!(bodies.len() >= 2, "byte cap did not split");
+        let mut covered = Vec::new();
+        for b in &bodies {
+            assert!(b.len() <= t.diff_max_body_bytes);
+            let j = parse_json(b).unwrap();
+            let chunk = crate::proto::manifest_from_json(j.get("manifest").unwrap()).unwrap();
+            covered.extend(chunk.into_keys());
+        }
+        assert_eq!(covered, korean.keys().cloned().collect::<Vec<_>>());
+
+        // An empty tree still sends exactly one (empty) diff.
+        assert_eq!(
+            plan_diff_bodies(&Manifest::new(), &[], false, 10, 10).len(),
+            1
+        );
+    }
+
+    /// The 35,000-short-name tree through the real daemon request path (body cap, in-flight
+    /// budget, JSON parse budget): every default diff piece is answered, and the union of the
+    /// `need` lists is exactly the manifest, each path once.
+    #[test]
+    fn daemon_answers_every_default_diff_piece_of_a_35k_short_name_tree() {
+        let daemon = TestDaemon::start("diff_35k");
+        let t = SyncTuning::default();
+        let man: Manifest = (0..35_000usize)
+            .map(|i| (format!("f{i:05}"), entry(0, "ef")))
+            .collect();
+        let bodies = plan_diff_bodies(
+            &man,
+            &default_excludes(),
+            false,
+            t.diff_max_entries,
+            t.diff_max_body_bytes,
+        );
+        let mut conn = ClientConn::connect_raw(
+            "127.0.0.1",
+            daemon.addr.port(),
+            daemon.token(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let mut need = std::collections::BTreeSet::new();
+        for b in &bodies {
+            let (st, body) = conn
+                .request(
+                    "POST",
+                    "/v1/ws/diff_35k/diff",
+                    "application/json",
+                    b.as_bytes(),
+                    Duration::from_secs(120),
+                )
+                .unwrap();
+            assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+            let rep = parse_json(&String::from_utf8_lossy(&body)).unwrap();
+            for p in need_from_diff_reply(&rep, &man).unwrap() {
+                assert!(need.insert(p), "a path was listed twice");
+            }
+        }
+
+        assert!(need.iter().eq(man.keys()), "need differs from the manifest");
+    }
+
+    /// Measurement aid (run with `--ignored --nocapture`): the most manifest entries one diff
+    /// body can carry before the daemons' JSON parse budget refuses it, per key length.
+    #[test]
+    #[ignore]
+    fn measure_diff_parse_capacity() {
+        for key_len in [5usize, 12, 24, 48, 96, 160] {
+            let body_for = |n: usize| -> String {
+                let mut m = Manifest::new();
+                for i in 0..n {
+                    m.insert(format!("{i:0key_len$x}"), entry(0, "ab"));
+                }
+                let all: Vec<(&String, &FileEntry)> = m.iter().collect();
+                diff_body(&all, &default_excludes(), false)
+            };
+            let fits = |n: usize| {
+                let b = body_for(n);
+                crate::json::parse_json_bounded(&b, daemon_parse_budget(b.len())).is_ok()
+            };
+            let (mut lo, mut hi) = (1000usize, 80_000usize);
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            println!(
+                "key_len={key_len:>3} max_entries={lo:>6} body_at_max={:>8}B per_entry={}B",
+                body_for(lo).len(),
+                body_for(lo).len() / lo
+            );
+        }
+    }
+
+    #[test]
+    fn diff_reply_without_a_proper_need_list_is_an_error() {
+        let mut man = Manifest::new();
+        man.insert("a.cs".into(), entry(1, "00"));
+        let ok = parse_json(r#"{"ok":true,"need":["a.cs"]}"#).unwrap();
+        assert_eq!(need_from_diff_reply(&ok, &man).unwrap(), vec!["a.cs"]);
+        let none = parse_json(r#"{"ok":true,"need":[]}"#).unwrap();
+        assert!(need_from_diff_reply(&none, &man).unwrap().is_empty());
+        for bad in [
+            r#"{"ok":true}"#,
+            r#"{"ok":true,"need":"a.cs"}"#,
+            r#"{"ok":true,"need":[1]}"#,
+            r#"{"ok":true,"need":["b.cs"]}"#,
+        ] {
+            let j = parse_json(bad).unwrap();
+            assert!(need_from_diff_reply(&j, &man).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn sync_lock_lets_one_local_sync_per_node_and_workspace() {
+        let dir = scratch_dir("sync_lock");
+        let path = sync_lock_path(&dir, "old lap/../x", "ws_a");
+        assert_eq!(path, dir.join("locks").join("sync_old_lap____x.ws_a.lock"));
+        // `clean()` never emits '.', so two different (node, ws) pairs never share a file.
+        assert_ne!(
+            sync_lock_path(&dir, "a__b", "c"),
+            sync_lock_path(&dir, "a", "b__c")
+        );
+
+        let held = lock_sync_slot(&path, Duration::ZERO, "t").unwrap();
+        let err = lock_sync_slot(&path, Duration::from_millis(300), "t").unwrap_err();
+        assert!(err.starts_with("F-SYNC-LOCK:"), "{err}");
+        // Another workspace on the same node is independent.
+        let other = lock_sync_slot(
+            &sync_lock_path(&dir, "old lap/../x", "ws_b"),
+            Duration::ZERO,
+            "t",
+        )
+        .unwrap();
+        // A waiter gets the slot as soon as the holder lets go.
+        let p = path.clone();
+        let waiter =
+            thread::spawn(move || lock_sync_slot(&p, Duration::from_secs(20), "t").map(|_| ()));
+        thread::sleep(Duration::from_millis(300));
+        drop(held);
+        waiter.join().unwrap().unwrap();
+
+        drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `cmd /C <script>` (verbatim) or `sh -c <script>`.
+    fn shell(script: &str) -> Command {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd");
+            c.arg("/C").raw_arg(script);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        }
+    }
+
+    #[test]
+    fn child_commands_return_output_or_are_killed_at_the_deadline() {
+        // Normal output and status.
+        let out =
+            output_with_deadline(&mut shell("echo pcompute-ok"), Duration::from_secs(20)).unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("pcompute-ok"));
+
+        // stderr and a failing exit code come back as they are.
+        #[cfg(windows)]
+        let failing = "echo oops 1>&2 & exit /b 3";
+        #[cfg(not(windows))]
+        let failing = "echo oops >&2; exit 3";
+        let out = output_with_deadline(&mut shell(failing), Duration::from_secs(20)).unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("oops"));
+
+        // Output that reaches the buffer well after the child has exited, but before EOF, is
+        // kept: a loaded machine can run the reader threads that late, and a short fixed grace
+        // once dropped such output. A grandchild that writes two seconds after its parent exits
+        // stands in for the late reader.
+        #[cfg(windows)]
+        let late = "start /b cmd /C \"ping -n 3 127.0.0.1 >NUL & echo pcompute-late\"";
+        #[cfg(not(windows))]
+        let late = "(sleep 2; echo pcompute-late) & exit 0";
+        let out = output_with_deadline(&mut shell(late), Duration::from_secs(20)).unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("pcompute-late"),
+            "{out:?}"
+        );
+
+        // A descendant that inherits stdout (as a forked adb server can) holds the pipe open
+        // after the child exits: the child's output must still come back, by the deadline
+        // rather than when the descendant lets go (15 s or more later).
+        #[cfg(windows)]
+        let forks = "echo pcompute-ok & start /b ping -n 16 127.0.0.1";
+        #[cfg(not(windows))]
+        let forks = "echo pcompute-ok; sleep 15 & exit 0";
+        let t0 = Instant::now();
+        let out = output_with_deadline(&mut shell(forks), Duration::from_secs(2)).unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("pcompute-ok"),
+            "{out:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "waited on a pipe a descendant holds: {:?}",
+            t0.elapsed()
+        );
+
+        // A child past its deadline is killed: it never reaches its next step.
+        let dir = scratch_dir("child_kill");
+        let marker = dir.join("not_killed.txt");
+        assert!(!marker.display().to_string().contains(' '));
+        #[cfg(windows)]
+        let slow = format!(
+            "ping -n 3 127.0.0.1 >NUL & echo done > {}",
+            marker.display()
+        );
+        #[cfg(not(windows))]
+        let slow = format!("sleep 2; echo done > {}", marker.display());
+        let t0 = Instant::now();
+        let err = output_with_deadline(&mut shell(&slow), Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "the timed-out child kept running");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_policy_only_retries_transport_and_backpressure() {
+        assert!(reply_is_retryable(
+            503,
+            r#"{"error":"F-BUSY: server in-flight memory budget saturated"}"#
+        ));
+        assert!(reply_is_retryable(429, ""));
+        assert!(!reply_is_retryable(
+            503,
+            "F-DEPLOY-PENDING: daemon awaiting deploy commit"
+        ));
+        assert!(!reply_is_retryable(
+            413,
+            "F-LIMIT: body 5000000 exceeds endpoint cap 4194304"
+        ));
+        assert!(!reply_is_retryable(
+            409,
+            "F-WS-BUSY: workspace has 1 active job(s)"
+        ));
+        assert!(!reply_is_retryable(
+            401,
+            "F-AUTH: invalid or missing bearer token"
+        ));
+        assert!(reconnect_error_is_fatal(
+            "F-AUTH: node 'oldlap' rejected bearer token (HTTP 401)"
+        ));
+        assert!(reconnect_error_is_fatal(
+            "F-NODE-ID-MISMATCH: node 'note20u' expected node_id='a' but got 'b'"
+        ));
+        assert!(!reconnect_error_is_fatal(
+            "F-NET: SSH tunnel to 'oldlap' (oldlap) did not become healthy: refused"
+        ));
+        let pending = parse_json(r#"{"ok":true,"deploy_pending":true}"#).unwrap();
+        let refused = refuse_deploy_pending("oldlap", &pending).unwrap_err();
+        assert!(reconnect_error_is_fatal(&refused), "{refused}");
+        for fine in [r#"{"ok":true,"deploy_pending":false}"#, r#"{"ok":true}"#] {
+            assert!(refuse_deploy_pending("oldlap", &parse_json(fine).unwrap()).is_ok());
+        }
+        let b = [Duration::from_secs(1), Duration::from_secs(2)];
+        assert_eq!(backoff_before_retry(&b, 0), Duration::from_secs(1));
+        assert_eq!(backoff_before_retry(&b, 1), Duration::from_secs(1));
+        assert_eq!(backoff_before_retry(&b, 2), Duration::from_secs(2));
+        assert_eq!(backoff_before_retry(&b, 9), Duration::from_secs(2));
+        assert_eq!(backoff_before_retry(&[], 3), Duration::ZERO);
+        let total: Duration = (1..SyncTuning::default().max_attempts)
+            .map(|n| backoff_before_retry(&SyncTuning::default().backoff, n))
+            .sum();
+        assert!(
+            total > Duration::from_secs(29),
+            "default retry window must outlast the 29 s outage seen on 2026-12-03"
+        );
+        assert!(
+            SyncTuning::default().retry_window > total * 4,
+            "the time window must not cut the default tries short"
+        );
+    }
 }

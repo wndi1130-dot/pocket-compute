@@ -14,7 +14,7 @@ mod vsm;
 use client::{
     connect_node, default_config_path, default_excludes, fetch_logs, gen_job_id, load_fleet_config,
     print_doctor, print_job_summary, print_nodes_table, route_sync_and_submit, sync_pull_conn,
-    sync_push_conn, wait_job, SubmitOpts,
+    sync_push_node, wait_job, SubmitOpts, SyncSpec,
 };
 use daemon::{run_daemon, DEFAULT_PORT, DEFAULT_ROOT};
 use json::{parse_json, J};
@@ -331,20 +331,27 @@ fn main() {
             };
             excludes.extend(args.opts_all("--exclude"));
             let t0 = std::time::Instant::now();
-            match sync_push_conn(
-                &mut conn,
-                &probe.caps.os,
-                &ws,
-                &PathBuf::from(&sync_dir),
-                &excludes,
-                args.has("--force-hash"),
-            ) {
-                Ok((up, wire, total)) => {
+            let local_dir = PathBuf::from(&sync_dir);
+            let spec = SyncSpec {
+                target_os: &probe.caps.os,
+                ws: &ws,
+                local_dir: &local_dir,
+                excludes: &excludes,
+                force_hash: args.has("--force-hash"),
+                cache_path: None,
+            };
+            match sync_push_node(node, &mut conn, &spec) {
+                Ok((st, fresh)) => {
+                    let transport = fresh.as_ref().unwrap_or(&probe).transport.clone();
                     println!(
-                        "synced ws={ws} -> {} ({}) uploaded={up}/{total} wire={wire}B elapsed={}ms",
+                        "synced ws={ws} -> {} ({transport}) uploaded={}/{} wire={}B elapsed={}ms batches={} retries={}",
                         node.name,
-                        probe.transport,
-                        t0.elapsed().as_millis()
+                        st.needed_files,
+                        st.total_files,
+                        st.wire_bytes,
+                        t0.elapsed().as_millis(),
+                        st.batches,
+                        st.retries
                     );
                 }
                 Err(e) => {

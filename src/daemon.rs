@@ -2429,12 +2429,13 @@ pub fn run_daemon(
     Ok(())
 }
 
+/// In-process daemon fixtures shared by this module's tests and the client sync regression tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use std::sync::Barrier;
+    use std::net::SocketAddr;
 
-    fn test_state(tag: &str) -> Arc<DaemonState> {
+    pub(super) fn test_state(tag: &str) -> Arc<DaemonState> {
         let root = std::env::temp_dir().join(format!(
             "pcompute_daemon_test_{tag}_{}_{}",
             std::process::id(),
@@ -2479,6 +2480,97 @@ mod tests {
             last_cpu: Mutex::new(None),
         })
     }
+
+    /// Real `handle_client` behind an ephemeral loopback listener, one thread per connection,
+    /// exactly like `run_daemon`'s accept loop (pre-auth slot, handler guard).
+    pub(crate) struct TestDaemon {
+        pub(crate) addr: SocketAddr,
+        state: Arc<DaemonState>,
+        stop: Arc<AtomicBool>,
+        accept_thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl TestDaemon {
+        pub(crate) fn start(tag: &str) -> TestDaemon {
+            let state = test_state(tag);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test daemon");
+            let addr = listener.local_addr().expect("test daemon addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let (st, stop_flag) = (state.clone(), stop.clone());
+            let accept_thread = thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(stream) = incoming else { continue };
+                    if !try_acquire_slot(&st.preauth_conns, MAX_PREAUTH_CONNS) {
+                        continue;
+                    }
+                    st.active_handlers.fetch_add(1, Ordering::AcqRel);
+                    let hguard = HandlerGuard(st.clone());
+                    let slot = ConnSlotGuard::new_preauth(st.clone());
+                    let st_conn = st.clone();
+                    thread::spawn(move || handle_client(stream, st_conn, slot, hguard));
+                }
+            });
+            TestDaemon {
+                addr,
+                state,
+                stop,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        pub(crate) fn token(&self) -> String {
+            self.state.token.clone()
+        }
+
+        pub(crate) fn ws_root(&self, ws: &str) -> PathBuf {
+            self.state.root.join("workspaces").join(ws)
+        }
+
+        /// Puts the daemon into (or out of) "awaiting deploy commit": uploads are then refused
+        /// with `503 F-DEPLOY-PENDING` before their body is read, and health reports
+        /// `deploy_pending: true`.
+        pub(crate) fn set_deploy_pending(&self, on: bool) {
+            let flag = self.state.root.join(".deploy_pending");
+            if on {
+                fs::write(&flag, b"test").unwrap();
+            } else {
+                let _ = fs::remove_file(&flag);
+            }
+        }
+
+        /// Fakes a saturated in-flight body budget, so every request body is refused with
+        /// `503 F-BUSY` (explicit back-pressure) until cleared.
+        pub(crate) fn set_body_budget_saturated(&self, saturated: bool) {
+            let v = if saturated {
+                MAX_INFLIGHT_BODY_BYTES
+            } else {
+                0
+            };
+            self.state.inflight_body_bytes.store(v, Ordering::Release);
+        }
+    }
+
+    impl Drop for TestDaemon {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // Wake the blocking accept() so the loop observes `stop`.
+            let _ = TcpStream::connect(self.addr);
+            if let Some(h) = self.accept_thread.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_dir_all(&self.state.root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::test_state;
+    use super::*;
+    use std::sync::Barrier;
 
     fn make_terminal_rec(id: &str, ws: &str, run_seq: u64, finished_unix: u64) -> JobRecord {
         JobRecord {
