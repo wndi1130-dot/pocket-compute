@@ -1411,7 +1411,10 @@ pub fn read_line_bounded<R: BufRead>(
                     s.set_read_timeout(Some(dl.duration_since(now).max(Duration::from_millis(10))));
             }
         }
-        let avail = r.fill_buf()?;
+        let avail = match r.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            got => got?,
+        };
         if avail.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
@@ -1683,6 +1686,25 @@ pub fn send_http_request<W: Write, R: BufRead>(
 mod tests {
     use super::*;
     use std::io::{BufReader, Cursor};
+
+    /// A socket with a read timeout reports a signal as an error instead of reading on.
+    #[test]
+    fn an_interrupted_read_does_not_end_the_connection() {
+        struct Signalled<'a>(&'a [u8], bool);
+        impl Read for Signalled<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(3);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let mut r = BufReader::new(Signalled(b"HTTP/1.1 200 OK\r\nrest", false));
+        let line = read_line_bounded(&mut r, 100, None, None).unwrap();
+        assert_eq!(line.as_deref(), Some("HTTP/1.1 200 OK\r\n"));
+    }
 
     #[test]
     fn pack_unpack_roundtrip_with_korean_and_lz4_compression() {

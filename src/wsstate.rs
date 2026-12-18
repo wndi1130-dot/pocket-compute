@@ -217,6 +217,24 @@ pub fn try_lock_slot(path: &Path) -> Result<Option<fs::File>, String> {
     }
 }
 
+/// For tests that take a lock again right after it was let go. On Unix a child that another test is
+/// starting holds a copy of the descriptor, and so the lock, until its `exec`.
+#[cfg(test)]
+pub fn lock_slot_soon(path: &Path) -> fs::File {
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(f) = try_lock_slot(path).unwrap() {
+            return f;
+        }
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "{} stays locked",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Pure: folders that held a file of `gone` and hold none of `current`, deepest first. The job
 /// starts in `subdir`, so that folder and those above it stay.
 pub fn emptied_dirs(gone: &[String], current: &BTreeSet<String>, subdir: &str) -> Vec<String> {
@@ -466,7 +484,7 @@ mod tests {
         let first = try_lock_slot(&path).unwrap().expect("first lock");
         assert!(try_lock_slot(&path).unwrap().is_none());
         drop(first);
-        assert!(try_lock_slot(&path).unwrap().is_some());
+        lock_slot_soon(&path);
     }
 
     /// A repeated draw must not land in the folder just left, nor in one still to be removed.

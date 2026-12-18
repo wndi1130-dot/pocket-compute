@@ -1136,6 +1136,7 @@ pub fn spawn_in_job_suspended(
     workdir: Option<&Path>,
     envs: Option<&[(String, String)]>,
     extra_flags: u32,
+    _cores: Option<super::cores::JobCores>,
 ) -> Result<JobChild, String> {
     spawn_in_job_inner(job, exe, args, workdir, envs, extra_flags, true)
 }
@@ -1633,6 +1634,11 @@ pub fn probe_tools() -> Vec<String> {
     out
 }
 
+/// Windows places threads by core speed itself.
+pub fn job_cores(_threads: u32) -> Option<super::cores::JobCores> {
+    None
+}
+
 pub fn cpus_allowed_list() -> String {
     let n = std::thread::available_parallelism()
         .map(|p| p.get())
@@ -1708,6 +1714,7 @@ mod tests {
             None,
             None,
             CREATE_NO_WINDOW,
+            None,
         )
         .unwrap();
         // Cancel BEFORE calling resume -> zero instructions execute!
@@ -1730,6 +1737,7 @@ mod tests {
             None,
             None,
             CREATE_NO_WINDOW,
+            None,
         )
         .unwrap();
         ch1.resume().unwrap();

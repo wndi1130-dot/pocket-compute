@@ -1252,10 +1252,8 @@ mod tests {
         let daemon = TestDaemon::start("cr_slots");
         let f = Fix::new("slots");
         let fleet = f.fleet(&daemon, daemon.addr.port());
-        let hold = |k| {
-            let p = wsstate::run_lock_path(&f.state(), "tnode", &f.base(), k);
-            wsstate::try_lock_slot(&p).unwrap().unwrap()
-        };
+        let hold =
+            |k| wsstate::lock_slot_soon(&wsstate::run_lock_path(&f.state(), "tnode", &f.base(), k));
         let first = hold(0);
         let (code, _, err) = f.run(&fleet, "echo", "", &["build"]);
         assert_eq!(code, 0, "{err}");

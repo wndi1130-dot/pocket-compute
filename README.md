@@ -223,6 +223,8 @@ pcompute stats --days 7                 # runs, hits, waits, time spent and time
 `run` and `submit` wait up to 600 s for a busy slot (`--slot-wait N`, or `--no-wait` to fail at once; a full disk or a
 quarantined node fails at once anyway), and
 `pcompute run ... -- program arg 'arg with spaces'` quotes the arguments for whichever shell the node uses.
+On a phone that mixes slow and fast cores, a job of up to as many threads as there are fast cores runs on those only
+(`--threads` defaults to 4 there). Pass a higher `--threads` to let a job use every core.
 Names that look like credentials (`.env`, `*.pem`, `*.key`, `id_rsa*`, `.ssh/`, ...) are never sent, not even with
 `--include-all`; the names left out are listed on stderr.
 
