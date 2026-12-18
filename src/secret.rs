@@ -1,7 +1,12 @@
 //! Names that must never leave this machine.
 //!
-//! Invariant: only exact names and suffixes are matched; a substring rule such as
-//! `*token*` would block `src/token.rs` and break the build.
+//! Invariant: ordinary source files pass; a rule such as `*token*` would block `src/token.rs` and
+//! break the build. Only the two restricted folder names match anywhere inside a folder's name.
+
+/// A file that starts like an SSH key but ends in one of these is code about keys, not a key.
+const SOURCE_EXTS: [&str; 14] = [
+    "c", "cc", "cpp", "cs", "go", "h", "java", "js", "kt", "md", "py", "rs", "sh", "ts",
+];
 
 /// Pure: true when `rel` (slash separated, ASCII case-insensitive) names a credential
 /// file that must not be synced to a node.
@@ -13,18 +18,24 @@ pub fn is_secret_rel(rel: &str) -> bool {
     };
     // Only parent segments count: `.ssh` as the file name itself is not a directory.
     for seg in dirs {
-        if matches!(*seg, ".ssh" | ".gnupg" | ".aws" | "고객검증" | "도면자료") {
+        if matches!(*seg, ".ssh" | ".gnupg" | ".aws" | ".kube")
+            || seg.contains("고객검증")
+            || seg.contains("도면자료")
+        {
             return true;
         }
     }
-    if lower.ends_with(".cargo/credentials") || lower.ends_with(".cargo/credentials.toml") {
-        return true;
-    }
     let name = *last;
-    if name == ".env" {
+    if matches!(
+        (dirs.last().copied().unwrap_or(""), name),
+        (".cargo", "credentials") | (".docker", "config.json") | ("gh", "hosts.yml")
+    ) {
         return true;
     }
-    if name.starts_with(".env.") && name != ".env.example" {
+    if matches!(name, ".env.example" | ".env.sample" | ".env.template") {
+        return false;
+    }
+    if name == ".env" || name == ".envrc" || name.starts_with(".env.") {
         return true;
     }
     if name.ends_with(".env") {
@@ -32,36 +43,34 @@ pub fn is_secret_rel(rel: &str) -> bool {
     }
     if matches!(
         name,
-        ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | ".git-credentials"
-            | ".credentials.json"
-            | ".mcp.json"
-            | "secrets.json"
-            | "secrets.toml"
-            | "secrets.yaml"
-            | "secrets.yml"
+        ".netrc" | ".npmrc" | ".pypirc" | ".pgpass" | ".my.cnf" | ".git-credentials" | ".mcp.json"
     ) {
         return true;
     }
-    let json = name.ends_with(".json");
-    if json && (name.starts_with("credentials") || name.starts_with("service-account")) {
-        return true;
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    if matches!(ext, "json" | "toml" | "yaml" | "yml") {
+        let words = stem.replace('_', "-");
+        if words.split(['.', '-']).any(|w| w == "secrets")
+            || words.contains("credentials")
+            || words.contains("service-account")
+            || words.starts_with("client-secret")
+        {
+            return true;
+        }
     }
     if name.ends_with(".kdbx") || name.contains(".tfstate") {
         return true;
     }
-    if name.starts_with("id_rsa") || name.starts_with("id_dsa") {
-        return true;
-    }
-    if name.starts_with("id_ecdsa") || name.starts_with("id_ed25519") {
+    let ssh_key = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+    // `id_rsa.myhost.sh` is a key named after a host, so only a single dot counts as an extension.
+    let source = !stem.contains('.') && SOURCE_EXTS.contains(&ext);
+    if ssh_key.iter().any(|k| name.starts_with(k)) && !source {
         return true;
     }
     if name.ends_with(".pem") || name.ends_with(".pfx") || name.ends_with(".key") {
         return true;
     }
-    if name.ends_with(".p12") || name.ends_with(".jks") {
+    if matches!(ext, "p12" | "jks" | "ppk" | "ovpn") {
         return true;
     }
     if name.ends_with(".keystore") || name.ends_with(".token") {
@@ -84,9 +93,36 @@ mod tests {
             "vault.kdbx",
             "service-account-prod.json",
             "credentials-old.json",
+            "credentials2.json",
             "infra/terraform.tfstate.backup",
             ".mcp.json",
             "config/secrets.toml",
+            "고객검증_2026/a.csv",
+            "docs/2026 도면자료 v2/b.dwg",
+            "service_account.json",
+            "gcp/my-service-account.json",
+            "aws_credentials.json",
+            "config/secrets.prod.toml",
+            ".secrets.yaml",
+            ".envrc",
+            "id_rsa",
+            "keys/id_rsa_work",
+            "id_ed25519.bak",
+            "id_ecdsa_sk-cert.pub",
+            "keys/id_ed25519.myhost.sh",
+            "secrets-prod.toml",
+            "prod_secrets.json",
+            "app.secrets.yml",
+            ".credentials.prod.json",
+            "aws_credentials.yml",
+            "client_secret_12345.apps.googleusercontent.com.json",
+            "home/.kube/config",
+            "home/.docker/config.json",
+            "home/.config/gh/hosts.yml",
+            ".pgpass",
+            ".my.cnf",
+            "keys/server.ppk",
+            "vpn/office.ovpn",
         ] {
             assert!(is_secret_rel(p), "{p}");
         }
@@ -95,6 +131,16 @@ mod tests {
             "src/service_account.rs",
             "고객검증.md",
             "src/credentials.rs",
+            "src/id_ed25519.rs",
+            "tests/id_rsa_test.py",
+            "my.cargo/credentials",
+            "web/hosts.yml",
+            "config.json",
+            "src/app_secrets.ts",
+            "nosecrets.json",
+            ".env.sample",
+            ".env.template",
+            "src/secrets.prod.rs",
         ] {
             assert!(!is_secret_rel(p), "{p}");
         }
