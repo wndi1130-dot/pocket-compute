@@ -2250,6 +2250,8 @@ pub fn run_daemon(
     gate_cfg: GateConfig,
     boot_nonce: Option<String>,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::platform::unthrottle_current_process();
     init_daemon_process();
     fs::create_dir_all(&root).map_err(|e| format!("F-IO: mkdir {}: {e}", root.display()))?;
     fs::create_dir_all(root.join("workspaces"))

@@ -11,6 +11,8 @@
 //!   explicitly configured via `legacy_profile` in `nodes.json`.
 //! - P1: Uses `adb -s <serial> forward --no-rebind`, `ssh -o ExitOnForwardFailure=yes`,
 //!   case-collision check before Windows upload, and per-node isolated sync state.
+//! - W7: secret-like names are dropped from every push whatever the excludes say, and a job
+//!   waiting for a busy slot keeps the same failure message it had before it could wait.
 
 use crate::json::{parse_json, J};
 use crate::proto::{
@@ -18,10 +20,13 @@ use crate::proto::{
     send_http_request, unpack_slice, FileEntry, Manifest, DEFAULT_EXCLUDES,
     DEFAULT_SCAN_MEM_BUDGET_BYTES, MAX_CONTROL_BODY_BYTES, MAX_UPLOAD_BODY_BYTES,
 };
+use crate::queue::{self, Next, Verdict, WaitPolicy};
+use crate::secret::is_secret_rel;
 use crate::sha256::hex_of;
+use crate::shq::quote_argv;
 use crate::vsm::{
-    find_case_collision, is_pre_exec_admission_rejection, node_matches_requirements, valid_ident,
-    JobPhase, NodeHealthCaps,
+    find_case_collision, gate_outlasts_a_wait, is_pre_exec_admission_rejection,
+    node_matches_requirements, valid_ident, JobPhase, NodeHealthCaps, MAX_CMD_BYTES,
 };
 use std::fs;
 use std::io::{BufReader, Read, Write};
@@ -910,9 +915,13 @@ pub fn default_excludes() -> Vec<String> {
 }
 
 fn local_hash_cache_path(local_dir: &Path) -> PathBuf {
+    hash_cache_path_in(&default_state_dir(), local_dir)
+}
+
+pub fn hash_cache_path_in(state_dir: &Path, local_dir: &Path) -> PathBuf {
     let canon = fs::canonicalize(local_dir).unwrap_or_else(|_| local_dir.to_path_buf());
     let key = hex_of(canon.to_string_lossy().as_bytes());
-    default_state_dir()
+    state_dir
         .join("cache")
         .join(format!("ws_{}.json", &key[..16]))
 }
@@ -981,6 +990,8 @@ pub struct SyncSpec<'a> {
     pub force_hash: bool,
     /// Local hash cache file; `None` uses the per-user cache under `~/.pocket-compute/cache`.
     pub cache_path: Option<PathBuf>,
+    /// Already scanned tree; `Some` pushes it as is, so files created since the scan stay behind.
+    pub manifest: Option<&'a Manifest>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1283,6 +1294,63 @@ fn sync_gave_up(
     )
 }
 
+/// Names in `manifest` that must stay here, judged by the whole path: below `~/.aws` the relative
+/// name is only `credentials`.
+fn secret_names(local_dir: &Path, manifest: &Manifest) -> Vec<String> {
+    let full = fs::canonicalize(local_dir).unwrap_or_else(|_| local_dir.to_path_buf());
+    let base = if full.is_file() {
+        full.parent().unwrap_or(&full)
+    } else {
+        &full
+    };
+    let base = base.to_string_lossy().replace('\\', "/");
+    let secret = |k: &&String| is_secret_rel(&format!("{base}/{k}"));
+    manifest.keys().filter(secret).cloned().collect()
+}
+
+/// Scans `local_dir` for a push and drops every secret-like name from what may be sent, whatever
+/// the exclude list says: those names never leave this machine. Returns the pushed manifest and
+/// the blocked names, sorted.
+pub fn scan_for_push(
+    local_dir: &Path,
+    excludes: &[String],
+    cache_path: Option<&Path>,
+    force_hash: bool,
+) -> Result<(Manifest, Vec<String>), String> {
+    let default_cache;
+    let path: &Path = match cache_path {
+        Some(p) => p,
+        None => {
+            default_cache = local_hash_cache_path(local_dir);
+            &default_cache
+        }
+    };
+    let mut manifest = scan_manifest(local_dir, excludes, Some(path), force_hash)?;
+    let blocked = secret_names(local_dir, &manifest);
+    for rel in &blocked {
+        manifest.remove(rel);
+    }
+    Ok((manifest, blocked))
+}
+
+/// Names `scan_for_push` blocked, at most 10, with a count of the rest.
+pub fn report_blocked_secrets(blocked: &[String]) {
+    if blocked.is_empty() {
+        return;
+    }
+    let shown: Vec<&str> = blocked.iter().take(10).map(String::as_str).collect();
+    let rest = blocked.len() - shown.len();
+    let more = if rest > 0 {
+        format!(" (+{rest} more)")
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "[pcompute] not sent (secret-like name): {}{more}",
+        shown.join(", ")
+    );
+}
+
 /// Pushes `spec.local_dir` to the node behind `conn` in bounded diff/upload requests. On a
 /// transport drop (or explicit back-pressure) it swaps in a fresh connection from `reconnect`,
 /// re-diffs, and sends only what the node still lacks. It stops after `tuning.max_attempts`
@@ -1295,16 +1363,31 @@ pub fn sync_push_conn(
     spec: &SyncSpec,
     tuning: &SyncTuning,
 ) -> Result<SyncStats, String> {
-    let cache_path = spec
-        .cache_path
-        .clone()
-        .unwrap_or_else(|| local_hash_cache_path(spec.local_dir));
-    let manifest = scan_manifest(
-        spec.local_dir,
-        spec.excludes,
-        Some(&cache_path),
-        spec.force_hash,
-    )?;
+    let scanned;
+    let manifest = match spec.manifest {
+        Some(m) => {
+            let secret = secret_names(spec.local_dir, m);
+            if !secret.is_empty() {
+                return Err(format!("F-SECRET: not sent: {}", secret.join(", ")));
+            }
+            m
+        }
+        None => {
+            let cache_path = spec
+                .cache_path
+                .clone()
+                .unwrap_or_else(|| local_hash_cache_path(spec.local_dir));
+            let (found, blocked) = scan_for_push(
+                spec.local_dir,
+                spec.excludes,
+                Some(&cache_path),
+                spec.force_hash,
+            )?;
+            report_blocked_secrets(&blocked);
+            scanned = found;
+            &scanned
+        }
+    };
     if spec.target_os == "windows" {
         let keys: Vec<String> = manifest.keys().cloned().collect();
         if let Some((a, b)) = find_case_collision(&keys) {
@@ -1325,7 +1408,7 @@ pub fn sync_push_conn(
     loop {
         let mut last_err = match sync_round(
             conn,
-            &manifest,
+            manifest,
             spec,
             tuning,
             &mut stats,
@@ -1455,9 +1538,19 @@ pub fn sync_push_node(
     conn: &mut ClientConn,
     spec: &SyncSpec,
 ) -> Result<(SyncStats, Option<NodeProbeResult>), String> {
+    sync_push_node_in(&default_state_dir(), node, conn, spec)
+}
+
+/// `sync_push_node` with the state directory (home of the sync lock) given by the caller.
+pub fn sync_push_node_in(
+    state_dir: &Path,
+    node: &NodeConfig,
+    conn: &mut ClientConn,
+    spec: &SyncSpec,
+) -> Result<(SyncStats, Option<NodeProbeResult>), String> {
     let what = format!("ws={} to node '{}'", spec.ws, node.name);
     let _slot = lock_sync_slot(
-        &sync_lock_path(&default_state_dir(), &node.name, spec.ws),
+        &sync_lock_path(state_dir, &node.name, spec.ws),
         SYNC_LOCK_WAIT,
         &what,
     )?;
@@ -1529,6 +1622,11 @@ pub struct SubmitOpts {
     pub require_tools: Vec<String>,
     pub require_arch: Option<String>,
     pub overflow_ram_override: Option<u64>,
+    /// Program and arguments; when set, the command sent is `quote_argv` of them for the
+    /// resolved shell of the node that takes the job.
+    pub argv: Option<Vec<String>>,
+    /// `--id` came from the user, so it is kept across wait rounds (auto ids are renewed).
+    pub id_is_user_supplied: bool,
 }
 
 pub fn gen_job_id(prefix: &str) -> String {
@@ -1607,13 +1705,17 @@ pub fn submit_on_conn(conn: &mut ClientConn, opts: &SubmitOpts, shell: &str) -> 
 
 /// Routes a job across `fleet` (`--node auto`) or a named node, syncing to the chosen node
 /// and overflowing ONLY on pre-flight saturation or explicit pre-exec admission rejection!
+/// A round that accepts nothing asks `queue::next_step` whether to sleep and try again, so a
+/// busy slot is waited for instead of failing at once. `UnknownAmbiguous` never reaches that
+/// decision: the job may exist on the node, so the error is final.
 pub fn route_sync_and_submit(
     fleet: &FleetConfig,
     node_selector: &str,
     sync_dir: Option<&Path>,
     excludes: &[String],
     force_hash: bool,
-    opts: &SubmitOpts,
+    opts: &mut SubmitOpts,
+    wait: &WaitPolicy,
 ) -> Result<(NodeConfig, ClientConn, NodeProbeResult, J), (i32, String)> {
     let candidates: Vec<NodeConfig> = if node_selector == "auto" {
         fleet.nodes.clone()
@@ -1630,132 +1732,289 @@ pub fn route_sync_and_submit(
     };
 
     let auto_mode = node_selector == "auto";
-    let mut skip_reasons: Vec<String> = Vec::new();
+    let mut alive = candidates;
+    let started = Instant::now();
+    let mut round = 0u32;
+    let mut announced = false;
+    // A named node's latest gate rejection, kept for the `F-GATE` it still ends with.
+    let mut gate: Option<String> = None;
 
-    for node in candidates {
-        let (mut conn, mut probe) = match connect_node(&node) {
-            Ok(pair) => pair,
-            Err(e) => {
-                if !auto_mode || e.starts_with("F-AUTH:") || e.starts_with("F-NODE-ID-MISMATCH:") {
-                    return Err((3, e));
-                }
-                skip_reasons.push(format!("{}: unreachable ({e})", node.name));
-                continue;
-            }
-        };
+    loop {
+        let mut skip_reasons: Vec<String> = Vec::new();
+        let mut verdicts: Vec<Verdict> = Vec::new();
+        let mut ineligible: Vec<String> = Vec::new();
 
-        let resolved_shell = match &opts.shell {
-            Some(s) => s.clone(),
-            None => {
-                if probe.caps.os == "windows" {
-                    "cmd".into()
-                } else {
-                    "sh".into()
-                }
-            }
-        };
-
-        if let Err(reason) = node_matches_requirements(
-            &probe.caps,
-            &resolved_shell,
-            &opts.require_tools,
-            opts.require_arch.as_deref(),
-        ) {
-            if !auto_mode {
-                return Err((2, format!("F-CAPABILITY: node '{}': {reason}", node.name)));
-            }
-            skip_reasons.push(format!("{}: {reason}", node.name));
-            continue;
-        }
-
-        if auto_mode {
-            let ram_floor = opts.overflow_ram_override.unwrap_or(node.overflow_ram_mb);
-            if let Some(free_ram) = probe.caps.ram_free_mb {
-                if free_ram < ram_floor {
-                    let msg = format!(
-                        "{}: ram_free={}MB < overflow_ram={}MB -> overflowing",
-                        node.name, free_ram, ram_floor
-                    );
-                    eprintln!("[pcompute] {msg}");
+        for node in &alive {
+            let (mut conn, mut probe) = match connect_node(node) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if !auto_mode
+                        || e.starts_with("F-AUTH:")
+                        || e.starts_with("F-NODE-ID-MISMATCH:")
+                    {
+                        return Err((3, e));
+                    }
+                    let msg = format!("{}: unreachable ({e})", node.name);
+                    verdicts.push(Verdict::Ineligible(msg.clone()));
                     skip_reasons.push(msg);
+                    ineligible.push(node.name.clone());
                     continue;
                 }
+            };
+
+            let resolved_shell = match &opts.shell {
+                Some(s) => s.clone(),
+                None => {
+                    if probe.caps.os == "windows" {
+                        "cmd".into()
+                    } else {
+                        "sh".into()
+                    }
+                }
+            };
+
+            if let Err(reason) = node_matches_requirements(
+                &probe.caps,
+                &resolved_shell,
+                &opts.require_tools,
+                opts.require_arch.as_deref(),
+            ) {
+                if !auto_mode {
+                    return Err((2, format!("F-CAPABILITY: node '{}': {reason}", node.name)));
+                }
+                let msg = format!("{}: {reason}", node.name);
+                verdicts.push(Verdict::Ineligible(msg.clone()));
+                skip_reasons.push(msg);
+                ineligible.push(node.name.clone());
+                continue;
             }
-            if let (Some(act), Some(max_c)) = (probe.caps.active_jobs, probe.caps.max_concurrent) {
-                if act >= max_c {
+            if let Some(argv) = opts.argv.as_deref() {
+                // The length cap applies to the quoted command: quoting only makes it longer.
+                let quoted = match quote_argv(argv, &resolved_shell) {
+                    Ok(cmd) if cmd.len() <= MAX_CMD_BYTES => Ok(cmd),
+                    Ok(cmd) => Err(format!(
+                        "F-INPUT: quoted command is {} bytes, over the {MAX_CMD_BYTES} byte cap",
+                        cmd.len()
+                    )),
+                    Err(e) => Err(e),
+                };
+                match quoted {
+                    Ok(cmd) => opts.cmd = cmd,
+                    Err(e) => {
+                        if !auto_mode {
+                            return Err((2, e));
+                        }
+                        let msg = format!("{}: {e}", node.name);
+                        verdicts.push(Verdict::Ineligible(msg.clone()));
+                        skip_reasons.push(msg);
+                        ineligible.push(node.name.clone());
+                        continue;
+                    }
+                }
+            }
+
+            if auto_mode {
+                let ram_floor = opts.overflow_ram_override.unwrap_or(node.overflow_ram_mb);
+                if let Some(free_ram) = probe.caps.ram_free_mb {
+                    if free_ram < ram_floor {
+                        let msg = format!(
+                            "{}: ram_free={}MB < overflow_ram={}MB -> overflowing",
+                            node.name, free_ram, ram_floor
+                        );
+                        if round == 0 {
+                            eprintln!("[pcompute] {msg}");
+                        }
+                        verdicts.push(Verdict::Busy(msg.clone()));
+                        skip_reasons.push(msg);
+                        continue;
+                    }
+                }
+                if let (Some(act), Some(max_c)) =
+                    (probe.caps.active_jobs, probe.caps.max_concurrent)
+                {
+                    if act >= max_c {
+                        let msg = format!(
+                            "{}: slots saturated ({act}/{max_c}) -> overflowing",
+                            node.name
+                        );
+                        if round == 0 {
+                            eprintln!("[pcompute] {msg}");
+                        }
+                        verdicts.push(Verdict::Busy(msg.clone()));
+                        skip_reasons.push(msg);
+                        continue;
+                    }
+                }
+            }
+
+            if !auto_mode {
+                if let (Some(act), Some(max_c)) =
+                    (probe.caps.active_jobs, probe.caps.max_concurrent)
+                {
+                    // Full: the submit would be refused, and the job holding the slot may be
+                    // using the workspace this push would change.
+                    if act >= max_c {
+                        verdicts.push(Verdict::Busy(format!("{}: {act}/{max_c}", node.name)));
+                        gate = Some(format!(
+                            "F-GATE: node '{}' HTTP 429 F-GATE-CONCURRENCY: slots full ({act}/{max_c})",
+                            node.name
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(dir) = sync_dir {
+                let t_sync = Instant::now();
+                let target_os = probe.caps.os.clone();
+                let spec = SyncSpec {
+                    target_os: &target_os,
+                    ws: &opts.workspace,
+                    local_dir: dir,
+                    excludes,
+                    force_hash,
+                    cache_path: None,
+                    manifest: None,
+                };
+                // Sync stays pre-submit, so a resumed sync can never double-run the job (INV-02).
+                let (st, fresh) = sync_push_node(node, &mut conn, &spec).map_err(|e| (3, e))?;
+                if let Some(p) = fresh {
+                    probe = p;
+                }
+                eprintln!(
+                    "[pcompute] node={} ({}) sync ws={} files={}/{} wire={}B batches={} retries={} ({}ms)",
+                    node.name,
+                    probe.transport,
+                    opts.workspace,
+                    st.needed_files,
+                    st.total_files,
+                    st.wire_bytes,
+                    st.batches,
+                    st.retries,
+                    t_sync.elapsed().as_millis()
+                );
+            }
+
+            match submit_on_conn(&mut conn, opts, &resolved_shell) {
+                SubmitOutcome::Accepted(j) => {
+                    eprintln!(
+                        "[pcompute] dispatched job={} -> node={} ({} {}/{})",
+                        opts.id, node.name, probe.transport, probe.caps.os, probe.caps.arch
+                    );
+                    return Ok((node.clone(), conn, probe, j));
+                }
+                SubmitOutcome::PreExecRejected(st, txt) => {
+                    let lasting = gate_outlasts_a_wait(&txt);
+                    if !auto_mode {
+                        let msg = format!("F-GATE: node '{}' HTTP {st}: {txt}", node.name);
+                        if lasting {
+                            return Err((3, msg));
+                        }
+                        verdicts.push(Verdict::Busy(msg.clone()));
+                        gate = Some(msg);
+                        continue;
+                    }
                     let msg = format!(
-                        "{}: slots saturated ({act}/{max_c}) -> overflowing",
+                        "{}: pre-exec rejected (HTTP {st}) -> overflowing",
                         node.name
                     );
-                    eprintln!("[pcompute] {msg}");
+                    if round == 0 {
+                        eprintln!("[pcompute] {msg}");
+                    }
+                    if lasting {
+                        verdicts.push(Verdict::Ineligible(msg.clone()));
+                        ineligible.push(node.name.clone());
+                    } else {
+                        verdicts.push(Verdict::Busy(msg.clone()));
+                    }
                     skip_reasons.push(msg);
                     continue;
                 }
+                SubmitOutcome::HardError(e) => return Err((2, e)),
+                SubmitOutcome::UnknownAmbiguous(e) => return Err((3, e)),
             }
         }
 
-        if let Some(dir) = sync_dir {
-            let t_sync = Instant::now();
-            let target_os = probe.caps.os.clone();
-            let spec = SyncSpec {
-                target_os: &target_os,
-                ws: &opts.workspace,
-                local_dir: dir,
-                excludes,
-                force_hash,
-                cache_path: None,
-            };
-            // Sync stays pre-submit, so a resumed sync can never double-run the job (INV-02).
-            let (st, fresh) = sync_push_node(&node, &mut conn, &spec).map_err(|e| (3, e))?;
-            if let Some(p) = fresh {
-                probe = p;
-            }
-            eprintln!(
-                "[pcompute] node={} ({}) sync ws={} files={}/{} wire={}B batches={} retries={} ({}ms)",
-                node.name,
-                probe.transport,
-                opts.workspace,
-                st.needed_files,
-                st.total_files,
-                st.wire_bytes,
-                st.batches,
-                st.retries,
-                t_sync.elapsed().as_millis()
-            );
-        }
-
-        match submit_on_conn(&mut conn, opts, &resolved_shell) {
-            SubmitOutcome::Accepted(j) => {
-                eprintln!(
-                    "[pcompute] dispatched job={} -> node={} ({} {}/{})",
-                    opts.id, node.name, probe.transport, probe.caps.os, probe.caps.arch
-                );
-                return Ok((node, conn, probe, j));
-            }
-            SubmitOutcome::PreExecRejected(st, txt) => {
-                if !auto_mode {
-                    return Err((3, format!("F-GATE: node '{}' HTTP {st}: {txt}", node.name)));
+        // Nodes that cannot take the job stay out of every later round, so a dead node is not
+        // dialled again each backoff.
+        alive.retain(|n| !ineligible.contains(&n.name));
+        match queue::next_step(
+            wait,
+            started.elapsed(),
+            round,
+            std::process::id(),
+            &verdicts,
+        ) {
+            Next::GiveUp => {
+                if let Some(msg) = gate {
+                    return Err((3, msg));
                 }
-                let msg = format!(
-                    "{}: pre-exec rejected (HTTP {st}) -> overflowing",
-                    node.name
-                );
-                eprintln!("[pcompute] {msg}");
-                skip_reasons.push(msg);
-                continue;
+                return Err((
+                    3,
+                    format!(
+                        "F-NO-NODE: no eligible node accepted job (checked: {})",
+                        skip_reasons.join(" | ")
+                    ),
+                ));
             }
-            SubmitOutcome::HardError(e) => return Err((2, e)),
-            SubmitOutcome::UnknownAmbiguous(e) => return Err((3, e)),
+            Next::Sleep(d) => {
+                if !announced {
+                    announced = true;
+                    eprintln!(
+                        "[pcompute] all eligible slots are busy; waiting up to {}s (--no-wait to fail at once)",
+                        wait.max_wait.as_secs()
+                    );
+                }
+                thread::sleep(d);
+                round += 1;
+                // The id was rejected by the gate, not accepted, so a new auto id cannot run the
+                // job twice; a user-given id is kept and its 409 stays a hard error.
+                if !opts.id_is_user_supplied {
+                    opts.id = gen_job_id("pc");
+                }
+            }
         }
     }
+}
 
-    Err((
-        3,
-        format!(
-            "F-NO-NODE: no eligible node accepted job (checked: {})",
-            skip_reasons.join(" | ")
-        ),
-    ))
+/// One job's record, `Ok(None)` when the node does not know the id (HTTP 404).
+pub fn job_status(conn: &mut ClientConn, id: &str) -> Result<Option<J>, String> {
+    let (st, body) = conn.request(
+        "GET",
+        &format!("/v1/jobs/{id}"),
+        "",
+        &[],
+        Duration::from_secs(10),
+    )?;
+    if st == 404 {
+        return Ok(None);
+    }
+    if st != 200 {
+        return Err(format!(
+            "F-STATUS: HTTP {st}: {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    let j =
+        parse_json(&String::from_utf8_lossy(&body)).map_err(|e| format!("F-STATUS: reply: {e}"))?;
+    Ok(Some(j.get("job").cloned().unwrap_or(j)))
+}
+
+pub fn cancel_job(conn: &mut ClientConn, id: &str) -> Result<(), String> {
+    let (st, body) = conn.request(
+        "POST",
+        &format!("/v1/jobs/{id}/cancel"),
+        "application/json",
+        b"{}",
+        Duration::from_secs(15),
+    )?;
+    if st != 200 {
+        return Err(format!(
+            "F-CANCEL: HTTP {st}: {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    Ok(())
 }
 
 pub fn wait_job(conn: &mut ClientConn, id: &str, max_wait_secs: u64) -> Result<J, String> {
@@ -1969,7 +2228,7 @@ pub fn print_job_summary(job: &J) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::daemon::test_support::TestDaemon;
     use std::io::BufRead;
@@ -2047,12 +2306,17 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum Cut {
+    pub(crate) enum Cut {
         Never,
         /// Sever the connection once, when cumulative upload body bytes reach N.
         OnceAtUploadBytes(usize),
         /// Sever every upload as soon as its body starts (an outage that never ends).
         EveryUpload,
+        /// Sever every job submit as soon as its body starts, so every reply is lost.
+        EverySubmit,
+        /// Answer the first job submit with the gate's 429, as when the last slot was taken
+        /// between the health probe and the submit.
+        RefuseFirstSubmit,
     }
 
     #[derive(Default)]
@@ -2065,15 +2329,15 @@ mod tests {
 
     /// Loopback TCP proxy standing in for the SSH tunnel: parses HTTP/1.1 request framing so it
     /// can log every request and sever both directions mid-body like a dying tunnel.
-    struct FaultProxy {
-        addr: SocketAddr,
+    pub(crate) struct FaultProxy {
+        pub(crate) addr: SocketAddr,
         log: Arc<Mutex<ProxyLog>>,
         stop: Arc<AtomicBool>,
         accept_thread: Option<thread::JoinHandle<()>>,
     }
 
     impl FaultProxy {
-        fn start(upstream: SocketAddr, cut: Cut) -> FaultProxy {
+        pub(crate) fn start(upstream: SocketAddr, cut: Cut) -> FaultProxy {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let log = Arc::new(Mutex::new(ProxyLog::default()));
@@ -2109,7 +2373,7 @@ mod tests {
             }
         }
 
-        fn post_lengths(&self, suffix: &str) -> Vec<usize> {
+        pub(crate) fn post_lengths(&self, suffix: &str) -> Vec<usize> {
             self.log
                 .lock()
                 .unwrap()
@@ -2198,7 +2462,19 @@ mod tests {
                 .next()
                 .unwrap_or(0);
             let is_upload = method == "POST" && path.ends_with("/upload");
+            let is_submit = method == "POST" && path.ends_with("/v1/jobs/submit");
             log.lock().unwrap().reqs.push((method, path, cl));
+            if is_submit && matches!(*plan.lock().unwrap(), Cut::RefuseFirstSubmit) {
+                *plan.lock().unwrap() = Cut::Never;
+                let mut body = vec![0u8; cl];
+                let reply = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 18\r\n\r\nF-GATE-CONCURRENCY";
+                if rd.read_exact(&mut body).is_err()
+                    || (&client).write_all(reply.as_bytes()).is_err()
+                {
+                    return;
+                }
+                continue;
+            }
             if up_w.write_all(&head).is_err() {
                 return;
             }
@@ -2209,12 +2485,19 @@ mod tests {
                     Ok(0) | Err(_) => return,
                     Ok(n) => n,
                 };
+                let cut_submit = is_submit && matches!(*plan.lock().unwrap(), Cut::EverySubmit);
+                if cut_submit {
+                    log.lock().unwrap().cuts += 1;
+                    let _ = client.shutdown(Shutdown::Both);
+                    let _ = up.shutdown(Shutdown::Both);
+                    return;
+                }
                 if is_upload {
                     let mut lg = log.lock().unwrap();
                     lg.upload_bytes += n;
                     let mut p = plan.lock().unwrap();
                     let cut_now = match *p {
-                        Cut::Never => false,
+                        Cut::Never | Cut::EverySubmit | Cut::RefuseFirstSubmit => false,
                         Cut::EveryUpload => true,
                         Cut::OnceAtUploadBytes(at) => lg.upload_bytes >= at,
                     };
@@ -2260,6 +2543,7 @@ mod tests {
                 excludes: &[],
                 force_hash: false,
                 cache_path: Some(self.cache_dir.join("hash_cache.json")),
+                manifest: None,
             }
         }
 
@@ -3174,5 +3458,491 @@ mod tests {
             SyncTuning::default().retry_window > total * 4,
             "the time window must not cut the default tries short"
         );
+    }
+
+    /// The shell the in-process test daemon runs on this host.
+    fn test_shell() -> &'static str {
+        if cfg!(windows) {
+            "cmd"
+        } else {
+            "sh"
+        }
+    }
+
+    /// A command that keeps one daemon slot busy for about `secs` seconds.
+    fn busy_cmd(secs: u64) -> String {
+        if cfg!(windows) {
+            format!("ping -n {} 127.0.0.1 >NUL", secs + 1)
+        } else {
+            format!("sleep {secs}")
+        }
+    }
+
+    fn test_submit_opts(id: &str, ws: &str, cmd: &str) -> SubmitOpts {
+        SubmitOpts {
+            id: id.into(),
+            workspace: ws.into(),
+            cmd: cmd.into(),
+            shell: None,
+            subdir: String::new(),
+            priority: "below-normal".into(),
+            threads: None,
+            timeout_secs: 60,
+            log_cap_mb: 8,
+            force_rerun: false,
+            min_ram_mb: None,
+            min_disk_mb: None,
+            env: Vec::new(),
+            require_tools: Vec::new(),
+            require_arch: None,
+            overflow_ram_override: None,
+            argv: None,
+            id_is_user_supplied: false,
+        }
+    }
+
+    fn direct_conn(daemon: &TestDaemon) -> ClientConn {
+        ClientConn::connect_raw(
+            "127.0.0.1",
+            daemon.addr.port(),
+            daemon.token(),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+    }
+
+    /// Fills both slots of `daemon`'s test gate (max_concurrent 2) with jobs that run `secs`.
+    fn occupy_slots(daemon: &TestDaemon, secs: u64) {
+        let mut conn = direct_conn(daemon);
+        let cmd = busy_cmd(secs);
+        for i in 0..2 {
+            let opts = test_submit_opts(&format!("filler{i}"), "filler", &cmd);
+            let out = submit_on_conn(&mut conn, &opts, test_shell());
+            assert!(matches!(out, SubmitOutcome::Accepted(_)), "filler {i}");
+        }
+    }
+
+    /// Jobs the daemon holds for `ws`; every accepted submit creates exactly one.
+    fn jobs_in_ws(daemon: &TestDaemon, ws: &str) -> usize {
+        let mut conn = direct_conn(daemon);
+        let (st, body) = conn
+            .request("GET", "/v1/jobs", "", &[], Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(st, 200);
+        let j = parse_json(&String::from_utf8_lossy(&body)).unwrap();
+        j.arr_of("jobs").map_or(0, |a| {
+            a.iter()
+                .filter(|x| x.str_of("workspace") == Some(ws))
+                .count()
+        })
+    }
+
+    fn fleet_of(fx: &Fixture, nodes: Vec<NodeConfig>) -> FleetConfig {
+        FleetConfig {
+            nodes,
+            state_dir: fx.cache_dir.clone(),
+        }
+    }
+
+    /// The same node, reached through `proxy` as a tunnel stand-in.
+    fn node_via_proxy(fx: &Fixture, daemon: &TestDaemon, proxy: &FaultProxy) -> NodeConfig {
+        let mut node = fx.node_for(daemon, "tdaemon");
+        node.local_port = proxy.addr.port();
+        node.remote_port = proxy.addr.port();
+        node
+    }
+
+    /// `.env` and `k.pem` leave the machine under no option, even with an empty exclude list.
+    #[test]
+    fn secret_named_files_never_reach_the_node_even_with_no_excludes() {
+        let daemon = TestDaemon::start("secret_names");
+        let fx = Fixture::new("secret_names");
+        fs::write(fx.src.join(".env"), "SECRET=1").unwrap();
+        fs::write(fx.src.join("k.pem"), "-----BEGIN PRIVATE KEY-----").unwrap();
+        fs::create_dir_all(fx.src.join("src")).unwrap();
+        fs::write(fx.src.join("src/token.rs"), "pub fn t() {}\n").unwrap();
+        let cache = fx.cache_dir.join("hash_cache.json");
+        let (pushed, blocked) = scan_for_push(&fx.src, &[], Some(&cache), false).unwrap();
+        assert_eq!(
+            pushed.keys().cloned().collect::<Vec<_>>(),
+            vec!["src/token.rs".to_string()]
+        );
+        assert!(blocked.contains(&".env".to_string()), "{blocked:?}");
+        assert!(blocked.contains(&"k.pem".to_string()), "{blocked:?}");
+
+        let mut conn = direct_conn(&daemon);
+        let mut no_reconnect =
+            || -> Result<ClientConn, String> { Err("F-TEST: reconnect not expected".into()) };
+        let st = sync_push_conn(
+            &mut conn,
+            &mut no_reconnect,
+            &fx.spec("secrets"),
+            &no_wait_tuning(),
+        )
+        .unwrap();
+
+        assert_eq!(st.total_files, 1, "{st:?}");
+        let root = daemon.ws_root("secrets");
+        assert!(!root.join(".env").exists(), ".env reached the node");
+        assert!(!root.join("k.pem").exists(), "k.pem reached the node");
+        assert!(
+            root.join("src/token.rs").exists(),
+            "ordinary file was dropped"
+        );
+    }
+
+    /// Pointing the sync at the credential folder itself (or at one file in it) hides the folder
+    /// name from the relative paths, and must not let the contents through.
+    #[test]
+    fn a_credential_folder_or_file_as_the_sync_root_is_still_blocked() {
+        let fx = Fixture::new("secret_root");
+        let cache = fx.cache_dir.join("hash_cache.json");
+        for (dir, name) in [
+            (".aws", "credentials"),
+            (".ssh", "config"),
+            (".cargo", "credentials.toml"),
+        ] {
+            let root = fx.src.join(dir);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(name), "secret").unwrap();
+            for target in [root.clone(), root.join(name)] {
+                let (pushed, blocked) = scan_for_push(&target, &[], Some(&cache), false).unwrap();
+                assert!(
+                    pushed.is_empty(),
+                    "{} let {pushed:?} through",
+                    target.display()
+                );
+                assert_eq!(blocked, vec![name.to_string()], "{}", target.display());
+            }
+        }
+        let plain = fx.src.join("app");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("config"), "x").unwrap();
+        let (pushed, blocked) = scan_for_push(&plain, &[], Some(&cache), false).unwrap();
+        assert_eq!((pushed.len(), blocked.len()), (1, 0));
+    }
+
+    /// The caller may hand over its own scan; a secret in it is refused, not sent.
+    #[test]
+    fn a_prescanned_manifest_with_a_secret_is_refused() {
+        let daemon = TestDaemon::start("prescan_secret");
+        let fx = Fixture::new("prescan_secret");
+        fs::write(fx.src.join(".env"), "SECRET=1").unwrap();
+        let cache = fx.cache_dir.join("hash_cache.json");
+        let raw = scan_manifest(&fx.src, &[], Some(&cache), false).unwrap();
+        assert!(raw.contains_key(".env"));
+        let mut conn = direct_conn(&daemon);
+        let mut no_reconnect =
+            || -> Result<ClientConn, String> { Err("F-TEST: reconnect not expected".into()) };
+        let spec = SyncSpec {
+            manifest: Some(&raw),
+            ..fx.spec("presecret")
+        };
+        let res = sync_push_conn(&mut conn, &mut no_reconnect, &spec, &no_wait_tuning());
+        assert!(!daemon.ws_root("presecret").join(".env").exists());
+        assert!(res.err().unwrap().starts_with("F-SECRET:"));
+    }
+
+    /// A full disk does not empty itself while we wait, so the default wait must not apply.
+    #[test]
+    fn a_disk_rejection_fails_at_once_even_with_the_default_wait() {
+        let daemon = TestDaemon::start("disk_gate");
+        let fx = Fixture::new("disk_gate");
+        let fleet = fleet_of(&fx, vec![fx.node_for(&daemon, "tdaemon")]);
+        let wait = WaitPolicy {
+            max_wait: Duration::from_secs(20),
+        };
+        for (selector, want) in [
+            ("tdaemon", "F-GATE: node 'tdaemon' HTTP 503"),
+            ("auto", "F-NO-NODE"),
+        ] {
+            let mut opts = test_submit_opts(&gen_job_id("pc"), "diskgate", &busy_cmd(1));
+            opts.min_disk_mb = Some(1 << 40);
+            let t0 = Instant::now();
+            let err = route_sync_and_submit(&fleet, selector, None, &[], false, &mut opts, &wait)
+                .err()
+                .unwrap();
+            assert_eq!(err.0, 3, "{}", err.1);
+            assert!(err.1.starts_with(want), "{selector}: {}", err.1);
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "{selector} waited {:?}",
+                t0.elapsed()
+            );
+        }
+    }
+
+    /// While every slot is taken the tree is not pushed: the job that holds the slot may be using
+    /// that very workspace.
+    #[test]
+    fn a_full_named_node_gets_no_upload_while_we_wait() {
+        let daemon = TestDaemon::start("full_no_push");
+        let fx = Fixture::new("full_no_push");
+        fs::write(fx.src.join("a.txt"), "new").unwrap();
+        occupy_slots(&daemon, 8);
+        let fleet = fleet_of(&fx, vec![fx.node_for(&daemon, "tdaemon")]);
+        for secs in [0, 2] {
+            let mut opts = test_submit_opts(&gen_job_id("pc"), "fullpush", &busy_cmd(1));
+            let wait = WaitPolicy {
+                max_wait: Duration::from_secs(secs),
+            };
+            let src = Some(fx.src.as_path());
+            let err = route_sync_and_submit(&fleet, "tdaemon", src, &[], false, &mut opts, &wait)
+                .err()
+                .unwrap();
+            assert!(
+                err.1.starts_with("F-GATE: node 'tdaemon' HTTP 429"),
+                "{}",
+                err.1
+            );
+        }
+        assert!(
+            !daemon.ws_root("fullpush").join("a.txt").exists(),
+            "uploaded into a workspace while every slot was taken"
+        );
+    }
+
+    /// A manifest supplied in the spec is pushed as is: a file created after that scan is not.
+    #[test]
+    fn a_prescanned_manifest_is_pushed_without_a_second_scan() {
+        let daemon = TestDaemon::start("prescan");
+        let fx = Fixture::new("prescan");
+        fs::write(fx.src.join("a.txt"), "one").unwrap();
+        let cache = fx.cache_dir.join("hash_cache.json");
+        let (man, blocked) = scan_for_push(&fx.src, &[], Some(&cache), false).unwrap();
+        assert!(blocked.is_empty(), "{blocked:?}");
+        fs::write(fx.src.join("b.txt"), "two").unwrap();
+
+        let mut conn = direct_conn(&daemon);
+        let mut no_reconnect =
+            || -> Result<ClientConn, String> { Err("F-TEST: reconnect not expected".into()) };
+        let spec = SyncSpec {
+            manifest: Some(&man),
+            ..fx.spec("prescanned")
+        };
+        let st = sync_push_conn(&mut conn, &mut no_reconnect, &spec, &no_wait_tuning()).unwrap();
+
+        assert_eq!(st.total_files, 1, "{st:?}");
+        assert!(
+            !daemon.ws_root("prescanned").join("b.txt").exists(),
+            "a second scan uploaded a file created after the prescan"
+        );
+        assert_eq!(
+            manifest_pairs(&daemon.ws_root("prescanned")),
+            manifest_pairs(&fx.src)
+                .into_iter()
+                .filter(|(k, _, _)| k == "a.txt")
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A named node whose slot opens up is waited for, and the job is accepted exactly once.
+    #[test]
+    fn a_saturated_named_node_is_waited_for_then_accepted() {
+        let daemon = TestDaemon::start("wait_named");
+        let proxy = FaultProxy::start(daemon.addr, Cut::Never);
+        let fx = Fixture::new("wait_named");
+        occupy_slots(&daemon, 2);
+        let fleet = fleet_of(&fx, vec![node_via_proxy(&fx, &daemon, &proxy)]);
+        let mut opts = test_submit_opts(&gen_job_id("pc"), "waitslot", &busy_cmd(1));
+        let wait = WaitPolicy {
+            max_wait: Duration::from_secs(120),
+        };
+
+        let t0 = Instant::now();
+        let (chosen, _conn, _probe, _job) =
+            route_sync_and_submit(&fleet, "tdaemon", None, &[], false, &mut opts, &wait).unwrap();
+
+        assert_eq!(chosen.name, "tdaemon");
+        assert!(
+            t0.elapsed() >= Duration::from_secs(1),
+            "accepted without waiting for the slot"
+        );
+        assert_eq!(
+            proxy.post_lengths("/v1/jobs/submit").len(),
+            1,
+            "a submit was sent while every slot was taken"
+        );
+        assert_eq!(
+            jobs_in_ws(&daemon, "waitslot"),
+            1,
+            "the job was accepted more than once"
+        );
+    }
+
+    /// `--no-wait` keeps the immediate gate failure.
+    #[test]
+    fn no_wait_keeps_the_old_immediate_gate_failure() {
+        let daemon = TestDaemon::start("no_wait_gate");
+        let fx = Fixture::new("no_wait_gate");
+        occupy_slots(&daemon, 5);
+        let fleet = fleet_of(&fx, vec![fx.node_for(&daemon, "tdaemon")]);
+        let mut opts = test_submit_opts(&gen_job_id("pc"), "nowait", &busy_cmd(1));
+        let wait = WaitPolicy {
+            max_wait: Duration::ZERO,
+        };
+
+        let t0 = Instant::now();
+        let err = route_sync_and_submit(&fleet, "tdaemon", None, &[], false, &mut opts, &wait)
+            .err()
+            .unwrap();
+
+        assert_eq!(err.0, 3, "{}", err.1);
+        assert!(
+            err.1.starts_with("F-GATE: node 'tdaemon' HTTP 429"),
+            "{}",
+            err.1
+        );
+        // The wait it must not take is 600 s by default; 5 s is a loaded-machine margin.
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    /// Waiting ends at the deadline with the same message the gate gave before it could wait.
+    #[test]
+    fn waiting_ends_with_the_old_error_at_the_deadline() {
+        let daemon = TestDaemon::start("wait_deadline");
+        let fx = Fixture::new("wait_deadline");
+        occupy_slots(&daemon, 8);
+        let fleet = fleet_of(&fx, vec![fx.node_for(&daemon, "tdaemon")]);
+        let mut opts = test_submit_opts(&gen_job_id("pc"), "deadline", &busy_cmd(1));
+        let wait = WaitPolicy {
+            max_wait: Duration::from_secs(2),
+        };
+
+        let t0 = Instant::now();
+        let err = route_sync_and_submit(&fleet, "tdaemon", None, &[], false, &mut opts, &wait)
+            .err()
+            .unwrap();
+
+        assert_eq!(err.0, 3, "{}", err.1);
+        assert!(
+            err.1.starts_with("F-GATE: node 'tdaemon' HTTP 429"),
+            "{}",
+            err.1
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_secs(2),
+            "gave up before the deadline: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// Only ineligible nodes: nothing to wait for, so the old `F-NO-NODE` comes at once even
+    /// with the 600 s default wait.
+    #[test]
+    fn a_fleet_without_any_eligible_node_fails_without_waiting() {
+        let daemon = TestDaemon::start("no_eligible");
+        let fx = Fixture::new("no_eligible");
+        let fleet = fleet_of(&fx, vec![fx.node_for(&daemon, "tdaemon")]);
+        let mut opts = test_submit_opts(&gen_job_id("pc"), "noelig", &busy_cmd(1));
+        opts.require_tools = vec!["pcompute-tool-no-node-advertises".into()];
+        let wait = WaitPolicy {
+            max_wait: Duration::from_secs(600),
+        };
+
+        let t0 = Instant::now();
+        let err = route_sync_and_submit(&fleet, "auto", None, &[], false, &mut opts, &wait)
+            .err()
+            .unwrap();
+
+        assert_eq!(err.0, 3, "{}", err.1);
+        assert!(err.1.starts_with("F-NO-NODE:"), "{}", err.1);
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    /// A submit whose reply never arrives is ambiguous: one POST, no retry, no waiting.
+    #[test]
+    fn an_ambiguous_submit_is_never_sent_twice() {
+        let daemon = TestDaemon::start("ambiguous_submit");
+        let proxy = FaultProxy::start(daemon.addr, Cut::EverySubmit);
+        let fx = Fixture::new("ambiguous_submit");
+        let fleet = fleet_of(&fx, vec![node_via_proxy(&fx, &daemon, &proxy)]);
+        let mut opts = test_submit_opts(&gen_job_id("pc"), "ambiguous", &busy_cmd(1));
+        let wait = WaitPolicy {
+            max_wait: Duration::from_secs(600),
+        };
+
+        let t0 = Instant::now();
+        let err = route_sync_and_submit(&fleet, "tdaemon", None, &[], false, &mut opts, &wait)
+            .err()
+            .unwrap();
+
+        assert_eq!(err.0, 3, "{}", err.1);
+        assert!(err.1.starts_with("F-UNKNOWN:"), "{}", err.1);
+        assert_eq!(
+            proxy.post_lengths("/v1/jobs/submit").len(),
+            1,
+            "the submit was sent again after an ambiguous reply"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    /// An auto id is renewed before the retry after a gate rejection; a user's `--id` is kept.
+    #[test]
+    fn a_retry_after_an_explicit_rejection_uses_a_new_job_id() {
+        let wait = WaitPolicy {
+            max_wait: Duration::from_secs(120),
+        };
+        let daemon = TestDaemon::start("retry_id_auto");
+        let proxy = FaultProxy::start(daemon.addr, Cut::RefuseFirstSubmit);
+        let fx = Fixture::new("retry_id_auto");
+        let fleet = fleet_of(&fx, vec![node_via_proxy(&fx, &daemon, &proxy)]);
+        let rejected = gen_job_id("pc");
+        let mut opts = test_submit_opts(&rejected, "retryid", &busy_cmd(1));
+
+        route_sync_and_submit(&fleet, "tdaemon", None, &[], false, &mut opts, &wait).unwrap();
+
+        assert_eq!(proxy.post_lengths("/v1/jobs/submit").len(), 2);
+        assert_eq!(jobs_in_ws(&daemon, "retryid"), 1);
+        assert_ne!(opts.id, rejected, "the retry reused the rejected id");
+
+        let daemon2 = TestDaemon::start("retry_id_user");
+        let proxy2 = FaultProxy::start(daemon2.addr, Cut::RefuseFirstSubmit);
+        let fx2 = Fixture::new("retry_id_user");
+        let fleet2 = fleet_of(&fx2, vec![node_via_proxy(&fx2, &daemon2, &proxy2)]);
+        let mut opts2 = test_submit_opts("userjob1", "retryid2", &busy_cmd(1));
+        opts2.id_is_user_supplied = true;
+
+        route_sync_and_submit(&fleet2, "tdaemon", None, &[], false, &mut opts2, &wait).unwrap();
+
+        assert_eq!(proxy2.post_lengths("/v1/jobs/submit").len(), 2);
+        assert_eq!(opts2.id, "userjob1");
+    }
+
+    /// `-- <program> [args...]` is quoted for the shell of the node that takes the job.
+    #[test]
+    fn argv_is_quoted_for_the_shell_of_the_node_that_takes_the_job() {
+        let daemon = TestDaemon::start("argv_quote");
+        let fx = Fixture::new("argv_quote");
+        let fleet = fleet_of(&fx, vec![fx.node_for(&daemon, "tdaemon")]);
+        let argv = vec!["echo".to_string(), "a b".to_string()];
+        let mut opts = test_submit_opts(&gen_job_id("pc"), "argvws", "");
+        opts.argv = Some(argv.clone());
+        let wait = WaitPolicy {
+            max_wait: Duration::from_secs(60),
+        };
+
+        let (_chosen, mut conn, _probe, _job) =
+            route_sync_and_submit(&fleet, "tdaemon", None, &[], false, &mut opts, &wait).unwrap();
+
+        assert_eq!(
+            opts.cmd,
+            quote_argv(&argv, test_shell()).unwrap(),
+            "the submit did not carry the quoted command"
+        );
+        let job = wait_job(&mut conn, &opts.id, 30).unwrap();
+        assert_eq!(job.str_of("phase"), Some("succeeded"), "{job:?}");
+        let (out, err) = fetch_logs(&mut conn, &opts.id, 65536).unwrap();
+        // cmd's built-in echo prints its quotes; sh strips them before echo runs.
+        let want = if cfg!(windows) { "\"a b\"" } else { "a b" };
+        assert_eq!(out.trim(), want, "stdout={out:?} stderr={err:?}");
+    }
+
+    #[test]
+    fn job_status_reports_unknown_ids_as_none() {
+        let daemon = TestDaemon::start("job_status_none");
+        let mut conn = direct_conn(&daemon);
+
+        assert!(job_status(&mut conn, "no_such_job_id").unwrap().is_none());
     }
 }
