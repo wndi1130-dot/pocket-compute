@@ -73,8 +73,22 @@ impl Args {
         self.opt(flag).and_then(|s| s.parse().ok())
     }
 
-    fn f64_opt(&self, flag: &str) -> Option<f64> {
-        self.opt(flag).and_then(|s| s.parse().ok())
+    /// `None` when `flag` is absent. A value that is missing, unparsable or refused by `valid`
+    /// is an error, so a typo never turns into a default. `want` completes the message.
+    fn number<T: std::str::FromStr>(
+        &self,
+        flag: &str,
+        want: &str,
+        valid: impl Fn(&T) -> bool,
+    ) -> Result<Option<T>, String> {
+        if !self.has(flag) {
+            return Ok(None);
+        }
+        let raw = self.opt(flag).unwrap_or_default();
+        match raw.parse().ok().filter(valid) {
+            Some(value) => Ok(Some(value)),
+            None => Err(format!("F-INPUT: {flag} needs {want}, got '{raw}'")),
+        }
     }
 
     fn first_positional(&self, val_flags: &[&str]) -> Option<String> {
@@ -196,6 +210,36 @@ fn exit_with_ledger(
     process::exit(code);
 }
 
+/// Port and resource limits for `pcompute daemon`.
+fn daemon_limits(args: &Args) -> Result<(u16, GateConfig), String> {
+    const WHOLE: &str = "a whole number";
+    const CELSIUS: &str = "a number in Celsius such as 82.5";
+    let port = args.number("--port", "a number from 1 to 65535", |v: &u16| *v != 0)?;
+    let mut gate = GateConfig::default();
+    if let Some(v) = args.number("--min-ram-mb", WHOLE, |_| true)? {
+        gate.min_ram_mb = v;
+    }
+    if let Some(v) = args.number("--min-disk-mb", WHOLE, |_| true)? {
+        gate.min_disk_mb = v;
+    }
+    if let Some(v) = args.number("--max-concurrent", WHOLE, |_| true)? {
+        gate.max_concurrent = std::cmp::max(v, 1);
+    }
+    // NaN and infinity parse as f64 but would never trip the gate.
+    if let Some(v) = args.number("--max-cpu-temp", CELSIUS, |v: &f64| v.is_finite())? {
+        gate.max_cpu_temp_c = Some(v);
+    }
+    if let Some(v) = args.number("--max-batt-temp", CELSIUS, |v: &f64| v.is_finite())? {
+        gate.max_batt_temp_c = Some(v);
+    }
+    if args.has("--no-thermal-gate") {
+        gate.max_cpu_temp_c = None;
+        gate.max_batt_temp_c = None;
+        gate.require_thermal_sensors = false;
+    }
+    Ok((port.unwrap_or(DEFAULT_PORT), gate))
+}
+
 fn main() {
     #[cfg(windows)]
     ensure_windows_ssh_env();
@@ -252,29 +296,14 @@ fn main() {
     ];
 
     if sub == "daemon" {
-        let port = args.u64_opt("--port").unwrap_or(DEFAULT_PORT as u64) as u16;
+        let (port, gate) = match daemon_limits(&args) {
+            Ok(limits) => limits,
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(2);
+            }
+        };
         let root = resolve_daemon_root(args.opt("--root"));
-        let mut gate = GateConfig::default();
-        if let Some(v) = args.u64_opt("--min-ram-mb") {
-            gate.min_ram_mb = v;
-        }
-        if let Some(v) = args.u64_opt("--min-disk-mb") {
-            gate.min_disk_mb = v;
-        }
-        if let Some(v) = args.u64_opt("--max-concurrent") {
-            gate.max_concurrent = v.max(1) as usize;
-        }
-        if let Some(v) = args.f64_opt("--max-cpu-temp") {
-            gate.max_cpu_temp_c = Some(v);
-        }
-        if let Some(v) = args.f64_opt("--max-batt-temp") {
-            gate.max_batt_temp_c = Some(v);
-        }
-        if args.has("--no-thermal-gate") {
-            gate.max_cpu_temp_c = None;
-            gate.max_batt_temp_c = None;
-            gate.require_thermal_sensors = false;
-        }
         let boot_nonce = args.opt("--boot-nonce");
         if let Err(e) = run_daemon(root, port, gate, boot_nonce) {
             eprintln!("error: {e}");
@@ -738,6 +767,58 @@ fn main() {
             eprintln!("F-INPUT: unknown subcommand '{sub}'");
             usage();
             process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(line: &str) -> Result<(u16, GateConfig), String> {
+        daemon_limits(&Args(line.split(' ').map(str::to_string).collect()))
+    }
+
+    #[test]
+    fn daemon_numbers_are_used_as_given() {
+        let (port, gate) = limits(
+            "daemon --port 65535 --min-ram-mb 0 --min-disk-mb 5120 --max-concurrent 0 --max-cpu-temp 82.5",
+        )
+        .unwrap();
+        let default = GateConfig::default();
+        assert_eq!(port, 65535);
+        assert_eq!((gate.min_ram_mb, gate.min_disk_mb), (0, 5120));
+        assert_eq!(gate.max_concurrent, 1);
+        assert_eq!(gate.max_cpu_temp_c, Some(82.5));
+        assert_eq!(gate.max_batt_temp_c, default.max_batt_temp_c);
+
+        let (port, gate) = limits("daemon").unwrap();
+        assert_eq!(port, DEFAULT_PORT);
+        assert_eq!(gate.min_ram_mb, default.min_ram_mb);
+        assert_eq!(gate.max_concurrent, default.max_concurrent);
+    }
+
+    #[test]
+    fn daemon_refuses_numbers_it_cannot_use() {
+        for (line, flag, got) in [
+            ("daemon --port 70000", "--port", "70000"),
+            ("daemon --port 1942l", "--port", "1942l"),
+            ("daemon --port 0", "--port", "0"),
+            ("daemon --port", "--port", ""),
+            ("daemon --port --root x", "--port", "--root"),
+            ("daemon --min-ram-mb 2g", "--min-ram-mb", "2g"),
+            ("daemon --min-disk-mb -1", "--min-disk-mb", "-1"),
+            ("daemon --max-concurrent two", "--max-concurrent", "two"),
+            ("daemon --max-cpu-temp 82,5", "--max-cpu-temp", "82,5"),
+            ("daemon --max-cpu-temp NaN", "--max-cpu-temp", "NaN"),
+            ("daemon --max-batt-temp inf", "--max-batt-temp", "inf"),
+        ] {
+            let err = limits(line).err().unwrap_or_default();
+            assert!(
+                err.starts_with(&format!("F-INPUT: {flag} needs ")),
+                "{line}: {err}"
+            );
+            assert!(err.ends_with(&format!("got '{got}'")), "{line}: {err}");
         }
     }
 }
