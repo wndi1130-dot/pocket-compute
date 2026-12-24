@@ -14,6 +14,7 @@ use std::fs::File;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -37,6 +38,10 @@ const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
 
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION: i32 = 7;
+const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
+const PROCESS_SET_INFORMATION: u32 = 0x0200;
+const PROCESS_POWER_THROTTLING: i32 = 4;
 
 const ES_CONTINUOUS: u32 = 0x8000_0000;
 const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
@@ -187,6 +192,15 @@ extern "system" {
     fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
     fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+    fn CreateIoCompletionPort(file: Handle, port: Handle, key: usize, threads: u32) -> Handle;
+    fn GetQueuedCompletionStatus(
+        port: Handle,
+        message: *mut u32,
+        key: *mut usize,
+        overlapped: *mut usize,
+        millis: u32,
+    ) -> i32;
+    fn SetProcessInformation(process: Handle, class: i32, info: *const c_void, len: u32) -> i32;
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -209,6 +223,7 @@ extern "system" {
         overlapped: *mut Overlapped,
     ) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    fn GetCurrentProcess() -> Handle;
     fn GetProcessTimes(
         process: Handle,
         creation: *mut FileTime,
@@ -444,6 +459,102 @@ pub fn ensure_no_reparse_in_tree(root: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[repr(C)]
+struct PowerThrottling {
+    version: u32,
+    control: u32,
+    state: u32,
+}
+
+#[repr(C)]
+struct CompletionPortInfo {
+    key: usize,
+    port: Handle,
+}
+
+/// Windows parks windowless processes in EcoQoS, which ran every job 4-5x slower on the efficiency
+/// cores. The opt-out is per process and is NOT inherited, whatever the priority class.
+fn run_at_full_speed(process: Handle) -> bool {
+    let state = PowerThrottling {
+        version: 1,
+        control: 1,
+        state: 0,
+    };
+    unsafe {
+        SetProcessInformation(
+            process,
+            PROCESS_POWER_THROTTLING,
+            &state as *const PowerThrottling as *const c_void,
+            std::mem::size_of::<PowerThrottling>() as u32,
+        ) != 0
+    }
+}
+
+pub fn unthrottle_current_process() -> bool {
+    run_at_full_speed(unsafe { GetCurrentProcess() })
+}
+
+/// One completion port and one watcher thread for the whole process, shared by every job: nothing
+/// per job to stop, close or leak.
+fn full_speed_port() -> Option<Handle> {
+    static PORT: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = *PORT.get_or_init(|| {
+        let port =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        if port.is_null() {
+            return None;
+        }
+        let addr = port as usize;
+        let started = thread::Builder::new()
+            .name("job-full-speed".into())
+            .spawn(move || watch_port(addr as Handle));
+        if started.is_err() {
+            unsafe {
+                let _ = CloseHandle(port);
+            }
+            return None;
+        }
+        Some(addr)
+    });
+    addr.map(|a| a as Handle)
+}
+
+/// Best effort: on failure the job still works, at the old speed.
+fn run_job_at_full_speed(job: Handle) -> bool {
+    let Some(port) = full_speed_port() else {
+        return false;
+    };
+    let info = CompletionPortInfo { key: 0, port };
+    unsafe {
+        SetInformationJobObject(
+            job,
+            JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+            &info as *const CompletionPortInfo as *const c_void,
+            std::mem::size_of::<CompletionPortInfo>() as u32,
+        ) != 0
+    }
+}
+
+fn watch_port(port: Handle) {
+    loop {
+        let (mut message, mut key, mut pid) = (0u32, 0usize, 0usize);
+        let ok =
+            unsafe { GetQueuedCompletionStatus(port, &mut message, &mut key, &mut pid, u32::MAX) };
+        if ok == 0 {
+            break;
+        }
+        if message == JOB_OBJECT_MSG_NEW_PROCESS {
+            let process = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid as u32) };
+            if !process.is_null() {
+                run_at_full_speed(process);
+                unsafe {
+                    let _ = CloseHandle(process);
+                }
+            }
+        }
+    }
+}
+
 /// Per-job Windows Job Object with KILL_ON_JOB_CLOSE.
 pub struct KillOnCloseJob(Handle);
 unsafe impl Send for KillOnCloseJob {}
@@ -474,6 +585,7 @@ impl KillOnCloseJob {
                 unsafe { GetLastError() }
             ));
         }
+        run_job_at_full_speed(job.0);
         Ok(job)
     }
 
@@ -1024,6 +1136,7 @@ pub fn spawn_in_job_suspended(
     workdir: Option<&Path>,
     envs: Option<&[(String, String)]>,
     extra_flags: u32,
+    _cores: Option<super::cores::JobCores>,
 ) -> Result<JobChild, String> {
     spawn_in_job_inner(job, exe, args, workdir, envs, extra_flags, true)
 }
@@ -1521,6 +1634,11 @@ pub fn probe_tools() -> Vec<String> {
     out
 }
 
+/// Windows places threads by core speed itself.
+pub fn job_cores(_threads: u32) -> Option<super::cores::JobCores> {
+    None
+}
+
 pub fn cpus_allowed_list() -> String {
     let n = std::thread::available_parallelism()
         .map(|p| p.get())
@@ -1596,6 +1714,7 @@ mod tests {
             None,
             None,
             CREATE_NO_WINDOW,
+            None,
         )
         .unwrap();
         // Cancel BEFORE calling resume -> zero instructions execute!
@@ -1618,6 +1737,7 @@ mod tests {
             None,
             None,
             CREATE_NO_WINDOW,
+            None,
         )
         .unwrap();
         ch1.resume().unwrap();
@@ -1667,5 +1787,110 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "dummy_test_token");
         let _ = std::fs::remove_file(&p);
+    }
+
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryInformationJobObject(
+            job: Handle,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        fn GetProcessInformation(process: Handle, class: i32, info: *mut c_void, len: u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            name: *mut u16,
+            len: *mut u32,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    struct ProcessIdList {
+        assigned: u32,
+        listed: u32,
+        pids: [usize; 64],
+    }
+
+    /// (exe path, runs at full speed) per live process in the job; `None` when it cannot be read.
+    fn job_speeds(job: &KillOnCloseJob) -> Vec<Option<(String, bool)>> {
+        let mut list = ProcessIdList {
+            assigned: 0,
+            listed: 0,
+            pids: [0; 64],
+        };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.raw(),
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                &mut list as *mut ProcessIdList as *mut c_void,
+                std::mem::size_of::<ProcessIdList>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(ok != 0, "QueryInformationJobObject failed");
+        let mut out = Vec::new();
+        for pid in &list.pids[..list.listed as usize] {
+            let process = unsafe { OpenProcess(0x1000, 0, *pid as u32) };
+            if process.is_null() {
+                continue;
+            }
+            let mut state = PowerThrottling {
+                version: 1,
+                control: 0,
+                state: 0,
+            };
+            let mut name = [0u16; 260];
+            let mut len = name.len() as u32;
+            let read = unsafe {
+                let named = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len);
+                let asked = GetProcessInformation(
+                    process,
+                    PROCESS_POWER_THROTTLING,
+                    &mut state as *mut PowerThrottling as *mut c_void,
+                    std::mem::size_of::<PowerThrottling>() as u32,
+                );
+                let _ = CloseHandle(process);
+                named != 0 && asked != 0
+            };
+            out.push(read.then(|| {
+                let path = String::from_utf16_lossy(&name[..len as usize]).to_lowercase();
+                (path, state.control & 1 == 1 && state.state & 1 == 0)
+            }));
+        }
+        out
+    }
+
+    #[test]
+    fn full_speed_reaches_grandchildren_even_after_many_jobs() {
+        for _ in 0..200 {
+            drop(KillOnCloseJob::new().unwrap());
+        }
+        let job = KillOnCloseJob::new().unwrap();
+        let _child = spawn_in_job(
+            &job,
+            r"C:\Windows\System32\cmd.exe",
+            &["/C".into(), "cmd /c ping -n 9 127.0.0.1 >nul".into()],
+            None,
+            None,
+            CREATE_NO_WINDOW,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let mut seen = Vec::new();
+        while t0.elapsed() < Duration::from_secs(5) {
+            seen = job_speeds(&job);
+            let all_fast = seen.iter().all(|p| matches!(p, Some((_, true))));
+            let grandchild = seen.iter().flatten().any(|(p, _)| p.ends_with("ping.exe"));
+            if all_fast && grandchild {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("grandchild never reached full speed: {seen:?}");
     }
 }

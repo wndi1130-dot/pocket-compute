@@ -12,6 +12,7 @@
 //! - P0-06: `write -> file.sync_all() -> rename() -> parent_dir.sync_all()`.
 //! - P0-08: Real-time `/sys/class/thermal/thermal_zone*` + `/proc/meminfo` + `Cpus_allowed_list`.
 
+use super::cores::{self, JobCores};
 use crate::vsm::ThermalReading;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, CString, OsStr};
@@ -94,6 +95,7 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
     fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
     fn _exit(status: i32) -> !;
 }
 
@@ -193,6 +195,21 @@ pub fn cpus_allowed_list() -> String {
         }
     }
     "unknown".into()
+}
+
+/// The CPUs to pin a job of `threads` threads to. Read again for every job, since Android moves the
+/// daemon between cpusets.
+pub fn job_cores(threads: u32) -> Option<JobCores> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    let capacity: Vec<u32> = (0..)
+        .map_while(|n| {
+            let p = format!("/sys/devices/system/cpu/cpu{n}/cpu_capacity");
+            fs::read_to_string(p).ok()?.trim().parse().ok()
+        })
+        .collect();
+    cores::pick(&cpus_allowed_list(), &capacity, threads)
 }
 
 struct ThermalSensor {
@@ -925,6 +942,7 @@ pub fn spawn_in_job_suspended(
     workdir: Option<&Path>,
     envs: Option<&[(String, String)]>,
     extra_flags: u32,
+    cores: Option<JobCores>,
 ) -> Result<JobChild, String> {
     if job.is_terminated() {
         return Err("F-CANCELLED: job already terminated before spawn".into());
@@ -970,6 +988,10 @@ pub fn spawn_in_job_suspended(
             }
             if nice_val > 0 {
                 let _ = setpriority(PRIO_PROCESS, 0, nice_val);
+            }
+            // Best effort: a refused pin leaves the job on every CPU it was allowed before.
+            if let Some(c) = &cores {
+                let _ = sched_setaffinity(0, size_of_val(&c.mask), c.mask.as_ptr());
             }
             Ok(())
         });
@@ -1073,6 +1095,7 @@ mod tests {
             None,
             Some(&envs),
             BELOW_NORMAL_PRIORITY_CLASS,
+            None,
         )
         .unwrap();
         thread::sleep(Duration::from_millis(250));
@@ -1081,6 +1104,55 @@ mod tests {
         assert!(
             clean,
             "all descendants including subshell grandchildren must terminate"
+        );
+    }
+
+    #[test]
+    fn a_job_and_its_children_run_on_the_given_cpus_only() {
+        let allowed = cpus_allowed_list();
+        // All but the first CPU: phones switch cores off at any moment, and the kernel drops a pin
+        // that has no running CPU left.
+        let rest = cores::parse_cpu_list(&allowed).unwrap().split_off(1);
+        if rest.is_empty() {
+            return;
+        }
+        let mut mask = [0u64; 16];
+        for cpu in &rest {
+            mask[cpu / 64] |= 1 << (cpu % 64);
+        }
+        let seen = |cores| {
+            let job = KillOnCloseJob::new().unwrap();
+            let mut child = spawn_in_job_suspended(
+                &job,
+                &default_shell_path("sh").expect("sh available"),
+                &[
+                    "-c".into(),
+                    "grep Cpus_allowed_list /proc/self/status; exit 0".into(),
+                ],
+                None,
+                None,
+                NORMAL_PRIORITY_CLASS,
+                cores,
+            )
+            .unwrap();
+            let mut out = String::new();
+            let mut pipe = child.stdout.take().unwrap();
+            pipe.read_to_string(&mut out).unwrap();
+            child.wait_blocking().unwrap();
+            out.split_whitespace().last().unwrap().to_string()
+        };
+        let pin = |mask| Some(JobCores { mask, unpinned: 1 });
+        assert_eq!(cores::parse_cpu_list(&seen(pin(mask))), Some(rest));
+        assert_eq!(seen(None), allowed);
+        assert_eq!(
+            seen(pin([0; 16])),
+            allowed,
+            "a refused pin must not stop the job"
+        );
+        assert_eq!(
+            cpus_allowed_list(),
+            allowed,
+            "the daemon itself stays unpinned"
         );
     }
 

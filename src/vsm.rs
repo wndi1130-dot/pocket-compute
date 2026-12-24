@@ -425,6 +425,12 @@ pub fn is_pre_exec_admission_rejection(http_status: u16, body: &str) -> bool {
     false
 }
 
+/// Pure: a gate that minutes of waiting do not open. Slots, RAM and heat recover by themselves; a
+/// full disk or a quarantined node needs somebody to act.
+pub fn gate_outlasts_a_wait(body: &str) -> bool {
+    body.contains("F-GATE-DISK") || body.contains("F-GATE-QUARANTINE")
+}
+
 /// Fail-closed capability matching (INV-07): unknown fields NEVER satisfy requirements.
 #[derive(Debug, Clone)]
 pub struct NodeHealthCaps {

@@ -16,8 +16,8 @@
 use crate::json::{parse_json, parse_json_bounded, J};
 use crate::platform::{
     arch_name, atomic_replace, cpu_ticks, cpus_allowed_list, default_shell_path,
-    ensure_no_reparse_in_tree, free_disk_mb, init_daemon_process, is_reparse_point, os_name,
-    probe_shells, probe_tools, ram_info, random_hex, read_thermal,
+    ensure_no_reparse_in_tree, free_disk_mb, init_daemon_process, is_reparse_point, job_cores,
+    os_name, probe_shells, probe_tools, ram_info, random_hex, read_thermal,
     restrict_file_acl_to_current_user, set_keep_awake, spawn_in_job_suspended,
     write_secret_file_atomic, ExclusiveFileLock, KillOnCloseJob, BELOW_NORMAL_PRIORITY_CLASS,
     CREATE_NO_WINDOW, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
@@ -703,6 +703,7 @@ fn bounded_pipe_reader<R: Read + Send + 'static>(
             let n = match pipe.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
             byte_counter.fetch_add(n as u64, Ordering::Relaxed);
@@ -775,6 +776,7 @@ fn max_body_for_endpoint(method: &str, raw_path: &str) -> usize {
 
 fn build_child_env(
     threads: u32,
+    test_threads: Option<usize>,
     job_token: &str,
     extra_env: &[(String, String)],
 ) -> Vec<(String, String)> {
@@ -818,6 +820,10 @@ fn build_child_env(
             map.entry(key)
                 .or_insert_with(|| (k.to_string(), v.to_string()));
         }
+    }
+    if let Some(n) = test_threads {
+        let k = "RUST_TEST_THREADS";
+        map.entry(k.into()).or_insert((k.into(), n.to_string()));
     }
     for (k, v) in extra_env {
         #[cfg(windows)]
@@ -1493,7 +1499,11 @@ fn handle_request_with_json_budget(
             run_seq,
             random_hex(8).unwrap_or_else(|_| "0".into())
         );
-        let envs = build_child_env(threads, &job_token, &extra_env);
+        let cores = job_cores(threads);
+        // Rust's test harness counts the CPUs it may use. On the pinned ones alone it ran fewer
+        // tests at once and took up to 1.8 times as long, so it is told the number it had before.
+        let test_threads = cores.map(|c| c.unpinned);
+        let envs = build_child_env(threads, test_threads, &job_token, &extra_env);
 
         // P0-01 FIX: Spawn AND wait inside the SAME dedicated job-runner thread!
         let (spawn_tx, spawn_rx) = std::sync::mpsc::sync_channel::<Result<J, HttpReply>>(1);
@@ -1512,6 +1522,7 @@ fn handle_request_with_json_budget(
                     Some(&workdir),
                     Some(&envs),
                     CREATE_NO_WINDOW | prio_flag,
+                    cores,
                 ) {
                     Ok(c) => c,
                     Err(e) => {
@@ -2250,6 +2261,8 @@ pub fn run_daemon(
     gate_cfg: GateConfig,
     boot_nonce: Option<String>,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::platform::unthrottle_current_process();
     init_daemon_process();
     fs::create_dir_all(&root).map_err(|e| format!("F-IO: mkdir {}: {e}", root.display()))?;
     fs::create_dir_all(root.join("workspaces"))
@@ -2570,6 +2583,25 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::test_state;
     use super::*;
+
+    #[test]
+    fn a_pinned_job_keeps_its_test_threads_unless_the_caller_sets_them() {
+        let get = |pinned, extra: &[(String, String)]| {
+            build_child_env(4, pinned, "tok", extra)
+                .into_iter()
+                .filter(|(k, _)| k == "RUST_TEST_THREADS")
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>()
+        };
+        if std::env::var_os("RUST_TEST_THREADS").is_none() {
+            assert_eq!(get(Some(7), &[]), ["7"]);
+            assert!(get(None, &[]).is_empty());
+        }
+        assert_eq!(
+            get(Some(7), &[("RUST_TEST_THREADS".into(), "1".into())]),
+            ["1"]
+        );
+    }
     use std::sync::Barrier;
 
     fn make_terminal_rec(id: &str, ws: &str, run_seq: u64, finished_unix: u64) -> JobRecord {

@@ -2,25 +2,34 @@
 //! heterogeneous overflow mesh for repurposing non-root Android ARM64 phones alongside
 //! Windows/Linux hosts.
 
+mod auto;
+mod cargo_run;
 mod client;
 mod daemon;
 mod json;
+mod ledger;
 mod lz4;
 mod platform;
 mod proto;
+mod queue;
+mod rcache;
+mod secret;
 mod sha256;
+mod shq;
 mod vsm;
+mod wsstate;
 
 use client::{
-    connect_node, default_config_path, default_excludes, fetch_logs, gen_job_id, load_fleet_config,
-    print_doctor, print_job_summary, print_nodes_table, route_sync_and_submit, sync_pull_conn,
-    sync_push_node, wait_job, SubmitOpts, SyncSpec,
+    connect_node, default_config_path, default_excludes, default_state_dir, fetch_logs, gen_job_id,
+    load_fleet_config, print_doctor, print_job_summary, print_nodes_table, route_sync_and_submit,
+    sync_pull_conn, sync_push_node, wait_job, SubmitOpts, SyncSpec,
 };
 use daemon::{run_daemon, DEFAULT_PORT, DEFAULT_ROOT};
 use json::{parse_json, J};
+use queue::WaitPolicy;
 use std::path::PathBuf;
 use std::process;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vsm::{
     valid_ident, GateConfig, MAX_CMD_BYTES, MAX_LOG_CAP_MB, MAX_THREADS, MAX_TIMEOUT_SECS,
     MIN_LOG_CAP_MB, MIN_THREADS, MIN_TIMEOUT_SECS, PROTOCOL_VERSION,
@@ -100,11 +109,14 @@ USAGE:
                   [--threads N] [--timeout N] [--id <id>] [--subdir <rel>] [--env K=V]
                   --cmd \"<command>\" [--pull <subpath> --to <dir>]
   pcompute submit --node <name|auto> --ws <ws> --cmd \"<command>\" [same flags as run]
+  pcompute run|submit also take [--no-wait] [--slot-wait N] [-- <program> [args...]]
   pcompute status --node <name> <job_id>
   pcompute wait   --node <name> <job_id> [--wait-timeout N]
   pcompute logs   --node <name> <job_id> [--tail N]
   pcompute cancel --node <name> <job_id>
-  pcompute prune  --node <name> [--days N]"
+  pcompute prune  --node <name> [--days N]
+  pcompute cargo  [cargo args...]
+  pcompute stats  [--days N]"
     );
 }
 
@@ -151,6 +163,39 @@ fn ensure_windows_ssh_env() {
     }
 }
 
+/// Appends one `run`/`submit` row and leaves with `code`. The ledger never decides the exit.
+fn exit_with_ledger(
+    sub: &str,
+    node: &str,
+    ws: &str,
+    outcome: &str,
+    code: i32,
+    waited: Duration,
+    run: Duration,
+) -> ! {
+    let state_dir = default_state_dir();
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let row = ledger::LedgerRow {
+        ts_unix,
+        sub,
+        verb: "-",
+        node,
+        ws,
+        key16: "-",
+        outcome,
+        exit: code,
+        wait_ms: waited.as_millis() as u64,
+        // Sync and waiting share one pre-dispatch span here, so it all goes to wait_ms.
+        sync_ms: 0,
+        run_ms: run.as_millis() as u64,
+    };
+    ledger::append(&ledger::ledger_path(&state_dir), &row);
+    process::exit(code);
+}
+
 fn main() {
     #[cfg(windows)]
     ensure_windows_ssh_env();
@@ -160,7 +205,17 @@ fn main() {
         process::exit(0);
     }
     let sub = raw[0].as_str();
-    let args = Args(raw[1..].to_vec());
+    // On `run`/`submit` a lone `--` ends pcompute's own flags, `--config` included. What follows
+    // is the program and its arguments, quoted later for the shell of the node that takes the job.
+    let mut own: Vec<String> = raw[1..].to_vec();
+    let mut argv: Option<Vec<String>> = None;
+    if sub == "run" || sub == "submit" {
+        if let Some(i) = own.iter().position(|a| a == "--") {
+            argv = Some(own.split_off(i + 1));
+            own.pop();
+        }
+    }
+    let args = Args(own);
 
     let val_flags: &[&str] = &[
         "--config",
@@ -193,6 +248,7 @@ fn main() {
         "--arch",
         "--overflow-ram-mb",
         "--boot-nonce",
+        "--slot-wait",
     ];
 
     if sub == "daemon" {
@@ -225,6 +281,23 @@ fn main() {
             process::exit(1);
         }
         return;
+    }
+
+    // Before `--config` is read: a cargo line may carry its own `--config` for cargo itself.
+    if sub == "cargo" {
+        process::exit(cargo_run::cmd_cargo(&raw[1..]));
+    }
+    if sub == "stats" {
+        let days = args.u64_opt("--days").unwrap_or(7);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let since = now.saturating_sub(days.saturating_mul(86_400));
+        let text =
+            std::fs::read_to_string(ledger::ledger_path(&default_state_dir())).unwrap_or_default();
+        ledger::print_stats(&ledger::summarize(&text, since));
+        process::exit(0);
     }
 
     let cfg_path = args
@@ -339,6 +412,7 @@ fn main() {
                 excludes: &excludes,
                 force_hash: args.has("--force-hash"),
                 cache_path: None,
+                manifest: None,
             };
             match sync_push_node(node, &mut conn, &spec) {
                 Ok((st, fresh)) => {
@@ -363,12 +437,23 @@ fn main() {
         "run" | "submit" => {
             let node_sel = args.opt("--node").unwrap_or_else(|| "auto".into());
             let ws = args.opt("--ws").unwrap_or_else(|| "default".into());
-            let cmd = args.opt("--cmd").unwrap_or_default();
-            if cmd.trim().is_empty() || cmd.len() > MAX_CMD_BYTES || !valid_ident(&ws) {
+            let cmd_flag = args.opt("--cmd");
+            if cmd_flag.is_some() && argv.is_some() {
+                eprintln!("F-INPUT: --cmd and -- <program> [args...] cannot be used together");
+                process::exit(2);
+            }
+            let cmd = cmd_flag.unwrap_or_default();
+            let ok = match &argv {
+                Some(v) => !v.is_empty() && valid_ident(&ws),
+                None => !cmd.trim().is_empty() && cmd.len() <= MAX_CMD_BYTES && valid_ident(&ws),
+            };
+            if !ok {
                 eprintln!("F-INPUT: requires valid --ws and non-empty --cmd");
                 process::exit(2);
             }
-            let id = args.opt("--id").unwrap_or_else(|| gen_job_id("pc"));
+            let user_id = args.opt("--id");
+            let id_is_user_supplied = user_id.is_some();
+            let id = user_id.unwrap_or_else(|| gen_job_id("pc"));
             let mut req_tools: Vec<String> = Vec::new();
             for item in args.opts_all("--require") {
                 for tok in item.split(',') {
@@ -384,8 +469,8 @@ fn main() {
                     env_pairs.push((k.to_string(), v.to_string()));
                 }
             }
-            let opts = SubmitOpts {
-                id: id.clone(),
+            let mut opts = SubmitOpts {
+                id,
                 workspace: ws.clone(),
                 cmd,
                 shell: args.opt("--shell"),
@@ -411,6 +496,18 @@ fn main() {
                 require_tools: req_tools,
                 require_arch: args.opt("--arch"),
                 overflow_ram_override: args.u64_opt("--overflow-ram-mb"),
+                argv,
+                id_is_user_supplied,
+            };
+            let wait = WaitPolicy {
+                max_wait: if args.has("--no-wait") {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(
+                        args.u64_opt("--slot-wait")
+                            .unwrap_or(queue::DEFAULT_SLOT_WAIT_SECS),
+                    )
+                },
             };
             let mut excludes = if args.has("--include-all") {
                 vec![]
@@ -420,34 +517,56 @@ fn main() {
             excludes.extend(args.opts_all("--exclude"));
             let sync_dir = args.opt("--sync").map(PathBuf::from);
 
+            let t0 = Instant::now();
             let (chosen, mut conn, _probe, _sub_resp) = match route_sync_and_submit(
                 &fleet,
                 &node_sel,
                 sync_dir.as_deref(),
                 &excludes,
                 args.has("--force-hash"),
-                &opts,
+                &mut opts,
+                &wait,
             ) {
                 Ok(v) => v,
                 Err((code, msg)) => {
                     eprintln!("{msg}");
-                    process::exit(code);
+                    let outcome = if code == 3
+                        && (msg.starts_with("F-GATE") || msg.starts_with("F-NO-NODE"))
+                    {
+                        "gate"
+                    } else if msg.starts_with("F-UNKNOWN") {
+                        "ambiguous"
+                    } else {
+                        "error"
+                    };
+                    exit_with_ledger(
+                        sub,
+                        &node_sel,
+                        &ws,
+                        outcome,
+                        code,
+                        t0.elapsed(),
+                        Duration::ZERO,
+                    );
                 }
             };
+            let waited = t0.elapsed();
+            let id = opts.id.clone();
 
             if sub == "submit" {
                 println!("submitted id={id} node={}", chosen.name);
-                return;
+                exit_with_ledger(sub, &chosen.name, &ws, "ok", 0, waited, Duration::ZERO);
             }
 
             let wait_secs = args
                 .u64_opt("--wait-timeout")
                 .unwrap_or(opts.timeout_secs + 60);
+            let t_run = Instant::now();
             let final_job = match wait_job(&mut conn, &id, wait_secs) {
                 Ok(j) => j,
                 Err(e) => {
                     eprintln!("{e}");
-                    process::exit(3);
+                    exit_with_ledger(sub, &chosen.name, &ws, "error", 3, waited, t_run.elapsed());
                 }
             };
             let tail = args.u64_opt("--tail").unwrap_or(65536);
@@ -466,11 +585,28 @@ fn main() {
                     }
                     Err(e) => {
                         eprintln!("{e}");
-                        process::exit(3);
+                        exit_with_ledger(
+                            sub,
+                            &chosen.name,
+                            &ws,
+                            "error",
+                            3,
+                            waited,
+                            t_run.elapsed(),
+                        );
                     }
                 }
             }
-            process::exit(print_job_summary(&final_job));
+            let code = print_job_summary(&final_job);
+            exit_with_ledger(
+                sub,
+                &chosen.name,
+                &ws,
+                ledger::outcome_of_phase(&final_job),
+                code,
+                waited,
+                t_run.elapsed(),
+            );
         }
         "status" | "wait" | "logs" | "cancel" => {
             let name = args.opt("--node").unwrap_or_default();

@@ -16,7 +16,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const OCPK_MAGIC: &[u8; 5] = b"OCPK1";
 const CHUNK_SIZE: usize = 512 * 1024;
@@ -194,8 +194,20 @@ fn write_json_escaped_str<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
     w.write_all(b"\"")
 }
 
-/// Streams hash cache JSON directly to disk with budget-capped BufWriter (R7-04 + R8-W01: ZERO duplicate AST/String clone!).
-pub fn save_hash_cache_bounded(cache_path: &Path, man: &Manifest, writer_buf_bytes: usize) {
+/// Filesystem mtime granularity is at most 2s, so anything modified this recently before a scan
+/// could still be rewritten with the same (size, mtime) after being hashed (§4-6).
+pub const RACY_WINDOW_NS: u64 = 2_000_000_000;
+
+/// Streams hash cache JSON directly to disk with budget-capped BufWriter (R7-04 + R8-W01: ZERO
+/// duplicate AST/String clone!), skipping entries whose mtime is at or after
+/// `newest_trusted_mtime_ns`: those were hashed inside the scan's racy window, so a rewrite
+/// keeping their (size, mtime) would go unnoticed.
+fn save_hash_cache_filtered(
+    cache_path: &Path,
+    man: &Manifest,
+    writer_buf_bytes: usize,
+    newest_trusted_mtime_ns: u64,
+) {
     if !cache_path_safe(cache_path) || man.len() > MAX_PACK_FILES {
         return;
     }
@@ -218,10 +230,15 @@ pub fn save_hash_cache_bounded(cache_path: &Path, man: &Manifest, writer_buf_byt
     let write_res = (|| -> io::Result<()> {
         let mut w = std::io::BufWriter::with_capacity(buf_cap, f);
         w.write_all(b"{")?;
-        for (idx, (rel, e)) in man.iter().enumerate() {
-            if idx > 0 {
+        let mut wrote_entry = false;
+        for (rel, e) in man.iter() {
+            if e.mtime_ns >= newest_trusted_mtime_ns {
+                continue;
+            }
+            if wrote_entry {
                 w.write_all(b",")?;
             }
+            wrote_entry = true;
             write_json_escaped_str(&mut w, rel)?;
             write!(w, ":{{\"s\":{},\"m\":\"{}\",\"h\":", e.size, e.mtime_ns)?;
             write_json_escaped_str(&mut w, &e.sha256)?;
@@ -244,7 +261,8 @@ pub fn save_hash_cache_bounded(cache_path: &Path, man: &Manifest, writer_buf_byt
 }
 
 /// Incrementally merges newly unpacked file entries into an existing `hash_cache.json`
-/// instead of deleting the entire cache on upload, so the very next `diff` hits 100% cache.
+/// instead of deleting the entire cache on upload. Files written within the racy window are left
+/// out, so the next `diff` hashes just those again.
 pub fn merge_hash_cache_entries(
     cache_path: &Path,
     updates: &[(String, FileEntry)],
@@ -272,7 +290,12 @@ pub fn merge_hash_cache_entries(
         }
         merged.insert(rel.clone(), entry.clone());
     }
-    save_hash_cache_bounded(cache_path, &merged, 64 * 1024);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let trusted = now_ns.saturating_sub(RACY_WINDOW_NS);
+    save_hash_cache_filtered(cache_path, &merged, 64 * 1024, trusted);
 }
 
 pub fn scan_manifest(
@@ -302,6 +325,10 @@ pub fn scan_manifest_bounded(
     if !root.exists() {
         return Ok(Manifest::new());
     }
+    let scan_start_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
     if is_reparse_point(root) {
         return Err(format!(
             "F-SCOPE: root is a reparse point: {}",
@@ -358,7 +385,12 @@ pub fn scan_manifest_bounded(
         );
         if let Some(cp) = cache_path {
             if writer_buf > 0 {
-                save_hash_cache_bounded(cp, &man, writer_buf);
+                save_hash_cache_filtered(
+                    cp,
+                    &man,
+                    writer_buf,
+                    scan_start_ns.saturating_sub(RACY_WINDOW_NS),
+                );
             }
         }
         return Ok(man);
@@ -510,7 +542,12 @@ pub fn scan_manifest_bounded(
     if cache_dirty {
         if let Some(cp) = cache_path {
             if writer_buf > 0 {
-                save_hash_cache_bounded(cp, &man, writer_buf);
+                save_hash_cache_filtered(
+                    cp,
+                    &man,
+                    writer_buf,
+                    scan_start_ns.saturating_sub(RACY_WINDOW_NS),
+                );
             }
         }
     }
@@ -1374,7 +1411,10 @@ pub fn read_line_bounded<R: BufRead>(
                     s.set_read_timeout(Some(dl.duration_since(now).max(Duration::from_millis(10))));
             }
         }
-        let avail = r.fill_buf()?;
+        let avail = match r.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            got => got?,
+        };
         if avail.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
@@ -1647,6 +1687,25 @@ mod tests {
     use super::*;
     use std::io::{BufReader, Cursor};
 
+    /// A socket with a read timeout reports a signal as an error instead of reading on.
+    #[test]
+    fn an_interrupted_read_does_not_end_the_connection() {
+        struct Signalled<'a>(&'a [u8], bool);
+        impl Read for Signalled<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(3);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let mut r = BufReader::new(Signalled(b"HTTP/1.1 200 OK\r\nrest", false));
+        let line = read_line_bounded(&mut r, 100, None, None).unwrap();
+        assert_eq!(line.as_deref(), Some("HTTP/1.1 200 OK\r\n"));
+    }
+
     #[test]
     fn pack_unpack_roundtrip_with_korean_and_lz4_compression() {
         let base = std::env::temp_dir().join(format!("pcompute_ocpk_{}", std::process::id()));
@@ -1825,5 +1884,136 @@ mod tests {
             .contains("duplicate path"));
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    /// Scratch tree under `temp_dir`, removed on drop so tests never touch a real profile.
+    struct ScanDir(PathBuf);
+
+    impl ScanDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("pcompute_{name}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            ScanDir(p)
+        }
+
+        fn src(&self) -> PathBuf {
+            let p = self.0.join("src");
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        fn cache(&self) -> PathBuf {
+            self.0.join("hash_cache.json")
+        }
+    }
+
+    impl Drop for ScanDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cache_keys(cache: &Path) -> Vec<String> {
+        let text = fs::read_to_string(cache).unwrap_or_default();
+        match crate::json::parse_json(&text) {
+            Ok(J::Obj(entries)) => entries.into_iter().map(|(k, _)| k).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn cache_has(cache: &Path, key: &str) -> bool {
+        cache_keys(cache).contains(&key.to_string())
+    }
+
+    fn set_mtime_after(p: &Path, delta: Duration, future: bool) {
+        let f = OpenOptions::new().write(true).open(p).unwrap();
+        let t = if future {
+            SystemTime::now() + delta
+        } else {
+            SystemTime::now() - delta
+        };
+        f.set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn hash_cache_does_not_persist_entries_inside_the_racy_window() {
+        let d = ScanDir::new("racy_window_skip");
+        let src = d.src();
+        fs::write(src.join("fresh.txt"), "aaaa").unwrap();
+        let cache = d.cache();
+        scan_manifest(&src, &[], Some(&cache), false).unwrap();
+        assert!(cache.is_file());
+        assert!(!cache_has(&cache, "fresh.txt"));
+    }
+
+    /// A job can rewrite a file right after it was unpacked, inside one clock tick and at the
+    /// same size, so a hash taken at unpack time may not be stored either.
+    #[test]
+    fn merged_entries_inside_the_racy_window_are_not_persisted() {
+        let d = ScanDir::new("racy_merge");
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let entry = |mtime_ns: u64| FileEntry {
+            size: 4,
+            mtime_ns,
+            sha256: "a".repeat(64),
+        };
+        let updates = [
+            ("fresh.txt".to_string(), entry(now)),
+            ("old.txt".to_string(), entry(now - 10_000_000_000)),
+        ];
+        let cache = d.cache();
+        merge_hash_cache_entries(&cache, &updates, 64 * 1024 * 1024);
+        assert!(cache_has(&cache, "old.txt"));
+        assert!(!cache_has(&cache, "fresh.txt"));
+    }
+
+    #[test]
+    fn hash_cache_persists_entries_older_than_the_racy_window() {
+        let d = ScanDir::new("racy_window_keep");
+        let src = d.src();
+        let f = src.join("old.txt");
+        fs::write(&f, "aaaa").unwrap();
+        set_mtime_after(&f, Duration::from_secs(10), false);
+        let cache = d.cache();
+        scan_manifest(&src, &[], Some(&cache), false).unwrap();
+        assert!(cache_has(&cache, "old.txt"));
+    }
+
+    #[test]
+    fn same_size_rewrite_with_restored_mtime_inside_the_window_is_rehashed() {
+        let d = ScanDir::new("racy_window_rewrite");
+        let src = d.src();
+        let f = src.join("swap.txt");
+        fs::write(&f, "aaaa").unwrap();
+        let cache = d.cache();
+        let first = scan_manifest(&src, &[], Some(&cache), false).unwrap();
+        let first_sha = first.get("swap.txt").unwrap().sha256.clone();
+        let orig_mtime = fs::metadata(&f).unwrap().modified().unwrap();
+
+        fs::write(&f, "bbbb").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        let second = scan_manifest(&src, &[], Some(&cache), false).unwrap();
+        assert_ne!(second.get("swap.txt").unwrap().sha256, first_sha);
+    }
+
+    #[test]
+    fn future_mtimes_are_never_persisted() {
+        let d = ScanDir::new("racy_window_future");
+        let src = d.src();
+        let f = src.join("future.txt");
+        fs::write(&f, "aaaa").unwrap();
+        set_mtime_after(&f, Duration::from_secs(3600), true);
+        let cache = d.cache();
+        scan_manifest(&src, &[], Some(&cache), false).unwrap();
+        assert!(!cache_has(&cache, "future.txt"));
     }
 }
