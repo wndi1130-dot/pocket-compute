@@ -23,5 +23,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run test suite
         run: cargo test --verbose
+      - name: Termux setup script
+        if: runner.os == 'Linux'
+        run: bash scripts/test-setup-termux.sh
       - name: Release build
         run: cargo build --release

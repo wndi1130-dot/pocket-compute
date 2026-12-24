@@ -5,7 +5,8 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 echo "[1/4] Upgrading base packages (prevents libc++ symbol mismatch on fresh Termux installs)..."
-yes "" | pkg upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+# pkg may exit without reading all of its input; the SIGPIPE that ends `yes` is not a failure.
+{ yes "" || true; } | pkg upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 dpkg --configure -a
 
 echo "[2/4] Installing native ARM64 compute toolchain..."
@@ -13,7 +14,7 @@ pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-
   openssh python python-numpy clang rust ffmpeg nodejs git ripgrep
 
 echo "[3/4] Hardening Termux sshd (port 8022, key-only auth, PermitOpen 127.0.0.1:19421)..."
-mkdir -p "$HOME/.ssh" "$HOME/pocket-compute" "$HOME/.termux/boot"
+mkdir -p "$HOME/.ssh" "$HOME/bin" "$HOME/pocket-compute" "$HOME/.termux/boot"
 chmod 700 "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"

@@ -139,7 +139,7 @@ cargo build --release
 powershell -File scripts/build-android.ps1
 
 # Android ARM64 — Option B: Compile natively inside Termux (~19s on Snapdragon 865+)
-cargo build --release && install -m 755 target/release/pcompute "$HOME/bin/pcompute.new" && mv -f "$HOME/bin/pcompute.new" "$HOME/bin/pcompute"
+mkdir -p "$HOME/bin" && cargo build --release && install -m 755 target/release/pcompute "$HOME/bin/pcompute.new" && mv -f "$HOME/bin/pcompute.new" "$HOME/bin/pcompute"
 # Hot-restart daemon without killing start-pcompute.sh (keeps Termux Foreground Service alive):
 pkill -x pcompute || true
 ```
